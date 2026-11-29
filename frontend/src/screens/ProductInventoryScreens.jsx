@@ -1749,20 +1749,6 @@ export function AddEditProductScreen({ user, editingProduct, defaultCategoryId =
             />
           </div>
 
-          <div>
-            <label htmlFor="prod-model" className="block text-xs font-bold text-slate-700 mb-1">
-              {t('Model / Barcode')}
-            </label>
-            <input
-              id="prod-model"
-              type="text"
-              value={form.model}
-              onChange={(e) => setForm({ ...form, model: e.target.value })}
-              placeholder={t('e.g. A3102 / 8901001...')}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs"
-            />
-          </div>
-
           {isAdmin && (
             <div>
               <label htmlFor="prod-cost" className="block text-xs font-bold text-slate-700 mb-1">
@@ -1854,19 +1840,6 @@ export function AddEditProductScreen({ user, editingProduct, defaultCategoryId =
               value={form.warranty_months}
               onChange={(e) => setForm({ ...form, warranty_months: e.target.value })}
               className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs"
-            />
-          </div>
-
-          <div className="sm:col-span-2">
-            <label htmlFor="prod-desc" className="block text-xs font-bold text-slate-700 mb-1">
-              {t('Description & Specifications')}
-            </label>
-            <textarea
-              id="prod-desc"
-              rows={2}
-              value={form.description}
-              onChange={(e) => setForm({ ...form, description: e.target.value })}
-              className="w-full px-3.5 py-2 rounded-xl border border-slate-300 text-xs"
             />
           </div>
 
