@@ -3,6 +3,8 @@ import {
   Building2,
   CreditCard,
   Eye,
+  MessageCircle,
+  MessageSquare,
   Phone,
   Plus,
   Printer,
@@ -14,6 +16,59 @@ import { apiRequest, enqueueOfflineTransaction, getAllFromStore } from '../servi
 import { formatDate, formatTZS, printHtmlDocument } from '../utils/format';
 import { useLanguage } from '../utils/i18n';
 import Pagination, { usePagination } from '../components/Pagination';
+
+// ============================================================================
+// DEBTOR CALL, WHATSAPP & SMS REMINDER HELPERS
+// ============================================================================
+function normalizeDialPhone(phone) {
+  if (!phone) return '';
+  const cleaned = String(phone).trim().replace(/[^\d+]/g, '');
+  const digits = cleaned.replace(/\D/g, '');
+  if (!digits) return '';
+  if (cleaned.startsWith('+')) return `+${digits}`;
+  if (digits.startsWith('0') && digits.length >= 9) return `+255${digits.slice(1)}`;
+  if (digits.startsWith('255') && digits.length >= 12) return `+${digits}`;
+  return digits;
+}
+
+function buildDebtReminderMessage({ customerName, receiptNumber, balance, dueDate, t }) {
+  const formattedBalance = formatTZS(balance);
+  const duePart = dueDate
+    ? t(' (Due Date: {date})', { date: formatDate(dueDate) })
+    : '';
+  if (receiptNumber) {
+    return t(
+      'Hello {name}, this is a friendly payment reminder from KAMPANGO PHONES AND ELECTRONICS regarding Invoice {receipt}. Your remaining balance is {balance}{duePart}. Thank you for your business!',
+      {
+        name: customerName || t('Customer'),
+        receipt: receiptNumber,
+        balance: formattedBalance,
+        duePart,
+      }
+    );
+  }
+  return t(
+    'Hello {name}, this is a friendly payment reminder from KAMPANGO PHONES AND ELECTRONICS. Your total outstanding balance is {balance}{duePart}. Thank you for your business!',
+    {
+      name: customerName || t('Customer'),
+      balance: formattedBalance,
+      duePart,
+    }
+  );
+}
+
+function buildWhatsAppReminderHref(phone, message) {
+  const dial = normalizeDialPhone(phone);
+  const waDigits = dial.replace(/\D/g, '');
+  if (!waDigits) return '';
+  return `https://wa.me/${waDigits}?text=${encodeURIComponent(message)}`;
+}
+
+function buildSmsReminderHref(phone, message) {
+  const dial = normalizeDialPhone(phone);
+  if (!dial) return '';
+  return `sms:${dial}?body=${encodeURIComponent(message)}`;
+}
 
 // ============================================================================
 // SCREEN 13 & 14: CUSTOMERS & CUSTOMER PROFILE
@@ -314,7 +369,43 @@ export function CustomerProfileScreen({ customerId, onBack, onRecordRepayment })
         >
           {t('← Back to Customers')}
         </button>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {normalizeDialPhone(customer.phone) && (
+            <a
+              href={`tel:${normalizeDialPhone(customer.phone)}`}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition"
+              title={t('Call {phone}', { phone: customer.phone })}
+            >
+              <Phone className="w-3.5 h-3.5" /> {t('Call')}
+            </a>
+          )}
+          {Number(customer.outstanding_debt) > 0 && normalizeDialPhone(customer.phone) && (() => {
+            const reminderText = buildDebtReminderMessage({
+              customerName: customer.full_name,
+              balance: customer.outstanding_debt,
+              t,
+            });
+            return (
+              <>
+                <a
+                  href={buildWhatsAppReminderHref(customer.phone, reminderText)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-green-600 hover:bg-green-700 text-white text-xs font-bold shadow-sm transition"
+                  title={t('Send Debt Reminder via WhatsApp')}
+                >
+                  <MessageCircle className="w-3.5 h-3.5" /> {t('WhatsApp')}
+                </a>
+                <a
+                  href={buildSmsReminderHref(customer.phone, reminderText)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-sm transition"
+                  title={t('Send Debt Reminder via SMS')}
+                >
+                  <MessageSquare className="w-3.5 h-3.5" /> {t('SMS')}
+                </a>
+              </>
+            );
+          })()}
           <button
             type="button"
             onClick={handlePrintStatement}
@@ -548,42 +639,95 @@ export function DebtManagementScreen({ onOpenRepayment }) {
                   </td>
                 </tr>
               ) : (
-                debtsPg.pageItems.map((d) => (
-                  <tr key={d.sale_id} className="hover:bg-slate-50">
-                    <td className="py-3 px-4">
-                      <p className="font-bold text-slate-900">{d.customer_name}</p>
-                      <p className="text-[11px] text-slate-400">{d.customer_phone}</p>
-                    </td>
-                    <td className="py-3 px-4 font-bold text-blue-600">{d.receipt_number}</td>
-                    <td className="py-3 px-4 text-slate-600">{formatDate(d.due_date)}</td>
-                    <td className="py-3 px-4 text-right">{formatTZS(d.total_amount)}</td>
-                    <td className="py-3 px-4 text-right font-extrabold text-red-600">
-                      {formatTZS(d.outstanding_balance)}
-                    </td>
-                    <td className="py-3 px-4 text-center">
-                      <span
-                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase ${
-                          d.aging_status === 'overdue'
-                            ? 'bg-red-100 text-red-700'
-                            : d.aging_status === 'due_soon'
-                            ? 'bg-amber-100 text-amber-800'
-                            : 'bg-emerald-100 text-emerald-800'
-                        }`}
-                      >
-                        {t(d.aging_status)}
-                      </span>
-                    </td>
-                    <td className="py-3 px-4 text-center">
-                      <button
-                        type="button"
-                        onClick={() => onOpenRepayment(d)}
-                        className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs"
-                      >
-                        {t('Record Payment')}
-                      </button>
-                    </td>
-                  </tr>
-                ))
+                debtsPg.pageItems.map((d) => {
+                  const dialPhone = normalizeDialPhone(d.customer_phone);
+                  const reminderText = dialPhone
+                    ? buildDebtReminderMessage({
+                        customerName: d.customer_name,
+                        receiptNumber: d.receipt_number,
+                        balance: d.outstanding_balance,
+                        dueDate: d.due_date,
+                        t,
+                      })
+                    : '';
+                  return (
+                    <tr key={d.sale_id} className="hover:bg-slate-50">
+                      <td className="py-3 px-4">
+                        <p className="font-bold text-slate-900">{d.customer_name}</p>
+                        {dialPhone ? (
+                          <a
+                            href={`tel:${dialPhone}`}
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 hover:underline"
+                            title={t('Call {phone}', { phone: d.customer_phone })}
+                          >
+                            <Phone className="w-3 h-3" /> {d.customer_phone}
+                          </a>
+                        ) : (
+                          <p className="text-[11px] text-slate-400">{d.customer_phone || '—'}</p>
+                        )}
+                      </td>
+                      <td className="py-3 px-4 font-bold text-blue-600">{d.receipt_number}</td>
+                      <td className="py-3 px-4 text-slate-600">{formatDate(d.due_date)}</td>
+                      <td className="py-3 px-4 text-right">{formatTZS(d.total_amount)}</td>
+                      <td className="py-3 px-4 text-right font-extrabold text-red-600">
+                        {formatTZS(d.outstanding_balance)}
+                      </td>
+                      <td className="py-3 px-4 text-center">
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold uppercase ${
+                            d.aging_status === 'overdue'
+                              ? 'bg-red-100 text-red-700'
+                              : d.aging_status === 'due_soon'
+                              ? 'bg-amber-100 text-amber-800'
+                              : 'bg-emerald-100 text-emerald-800'
+                          }`}
+                        >
+                          {t(d.aging_status)}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-center">
+                        <div className="inline-flex flex-wrap items-center justify-center gap-1.5">
+                          {dialPhone && (
+                            <>
+                              <a
+                                href={`tel:${dialPhone}`}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs shadow-sm transition"
+                                title={t('Call {phone}', { phone: d.customer_phone })}
+                              >
+                                <Phone className="w-3.5 h-3.5" /> {t('Call')}
+                              </a>
+                              <a
+                                href={buildWhatsAppReminderHref(d.customer_phone, reminderText)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-green-600 hover:bg-green-700 text-white font-bold text-xs shadow-sm transition"
+                                title={t('Send Debt Reminder via WhatsApp')}
+                                aria-label={t('Send Debt Reminder via WhatsApp')}
+                              >
+                                <MessageCircle className="w-3.5 h-3.5" />
+                              </a>
+                              <a
+                                href={buildSmsReminderHref(d.customer_phone, reminderText)}
+                                className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs shadow-sm transition"
+                                title={t('Send Debt Reminder via SMS')}
+                                aria-label={t('Send Debt Reminder via SMS')}
+                              >
+                                <MessageSquare className="w-3.5 h-3.5" />
+                              </a>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onOpenRepayment(d)}
+                            className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs"
+                          >
+                            {t('Record Payment')}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

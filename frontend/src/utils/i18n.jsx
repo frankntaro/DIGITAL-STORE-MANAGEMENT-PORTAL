@@ -1740,6 +1740,16 @@ export const SW_DICTIONARY = {
   'Could not start live camera. Try "Use Phone Camera App" below.': 'Imeshindikana kuwasha kamera moja kwa moja. Jaribu "Tumia Kamera ya Simu" hapa chini.',
   'Camera is still focusing. Please try capturing again.': 'Kamera bado inajipanga. Tafadhali jaribu kupiga picha tena.',
   'Failed to capture photo from camera. Please try again.': 'Imeshindikana kupiga picha kutoka kwenye kamera. Tafadhali jaribu tena.',
+
+  // Customer Debt Call, WhatsApp & SMS Reminders
+  'Call': 'Piga Simu',
+  'Call {phone}': 'Piga simu {phone}',
+  'SMS': 'SMS',
+  'Send Debt Reminder via WhatsApp': 'Tuma Ukumbusho wa Deni kwa WhatsApp',
+  'Send Debt Reminder via SMS': 'Tuma Ukumbusho wa Deni kwa SMS',
+  ' (Due Date: {date})': ' (Tarehe ya Kulipa: {date})',
+  'Hello {name}, this is a friendly payment reminder from KAMPANGO PHONES AND ELECTRONICS regarding Invoice {receipt}. Your remaining balance is {balance}{duePart}. Thank you for your business!': 'Habari {name}, huu ni ukumbusho wa malipo kutoka KAMPANGO PHONES AND ELECTRONICS kuhusu ankara {receipt}. Baki ya deni lako ni {balance}{duePart}. Asante kwa kufanya biashara nasi!',
+  'Hello {name}, this is a friendly payment reminder from KAMPANGO PHONES AND ELECTRONICS. Your total outstanding balance is {balance}{duePart}. Thank you for your business!': 'Habari {name}, huu ni ukumbusho wa malipo kutoka KAMPANGO PHONES AND ELECTRONICS. Jumla ya deni lako linalobaki ni {balance}{duePart}. Asante kwa kufanya biashara nasi!',
 };
 
 // Build case-insensitive lookup map for SW_DICTIONARY
