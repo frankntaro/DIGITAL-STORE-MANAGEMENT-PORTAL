@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   FileSpreadsheet,
+  FileText,
   KeyRound,
   Lock,
   LogOut,
@@ -28,7 +29,21 @@ import {
 } from 'lucide-react';
 import { apiRequest, synchronizeOfflineQueue } from '../services/api';
 import { clearSyncedFromQueue, getOfflineQueue } from '../services/offlineDb';
-import { exportToCsv, formatDate, formatTZS, hasPermission, printHtmlDocument } from '../utils/format';
+import {
+  exportToCsv,
+  formatDate,
+  formatQtyNumber,
+  formatQtyWithUnit,
+  formatTZS,
+  hasPermission,
+  printHtmlDocument,
+} from '../utils/format';
+import {
+  downloadBusinessReportPdf,
+  openBusinessReportPdfPreview,
+  shareBusinessReportPdf,
+} from '../utils/pdfGenerator';
+import { exportReportToExcel } from '../utils/excelGenerator';
 import Pagination, { usePagination } from '../components/Pagination';
 
 // ============================================================================
@@ -981,109 +996,34 @@ export function ReturnsWarrantyScreen() {
 
 // ============================================================================
 // SCREEN 22: REPORTS & ANALYTICS (AT-19, AT-20)
+// 5 strictly separated, non-duplicating report views + pure PDF sharing + Excel
 // ============================================================================
-function buildShareableReportText({
-  settings,
-  startDate,
-  endDate,
-  tab,
-  summary,
-  byProduct,
-  byCategory,
-  byEmployee,
-  financialsPermitted,
-  canSeeInventoryValuation,
-  t,
-}) {
-  const shopName = settings?.shop_name || 'KAMPANGO PHONES AND ELECTRONICS';
-  const tabLabels = {
-    sales: t('Sales & Products'),
-    inventory: t('Inventory & Valuation'),
-    employees: t('Sales by Employee'),
-    finance: t('Financial P&L Statement'),
-  };
-  const lines = [
-    `${shopName}`,
-    `${t('BUSINESS & FINANCIAL REPORT')} — ${tabLabels[tab] || t('Reports & Financial Analytics')}`,
-    t('Period: {start} to {end}', { start: startDate, end: endDate }),
-    '----------------------------------------',
-    `${t('Net Sales Revenue')}: ${formatTZS(summary.sales_revenue)}`,
-    `${t('Total Cash Collected')}: ${formatTZS(summary.cash_collected)}`,
-    `${t('Accounts Receivable (AR)')}: ${formatTZS(summary.accounts_receivable)}`,
-  ];
-
-  if (canSeeInventoryValuation) {
-    lines.push(`${t('Inventory Cost Value')}: ${formatTZS(summary.inventory_cost_value)}`);
-  }
-
-  lines.push(`${t('Accounts Payable (Supplier Balances)')}: ${formatTZS(summary.accounts_payable)}`);
-
-  if (financialsPermitted) {
-    lines.push(
-      '----------------------------------------',
-      t('Financial P&L Summary'),
-      `${t('Gross Sales:')} ${formatTZS(summary.gross_sales)}`,
-      `${t('Less: Authorized Discounts:')} -${formatTZS(summary.total_discounts)}`,
-      `${t('Cost of Goods Sold (COGS)')}: -${formatTZS(summary.cogs)}`,
-      `${t('Gross Profit')}: ${formatTZS(summary.gross_profit)}`,
-      `${t('Operating Expenses')}: -${formatTZS(summary.operating_expenses)}`,
-      `${t('Net Profit')}: ${formatTZS(summary.net_profit)}`
-    );
-  }
-
-  if (tab === 'sales' && byProduct.length > 0) {
-    lines.push('----------------------------------------', t('Top Products Sold'));
-    byProduct.slice(0, 10).forEach((p, idx) => {
-      const profitPart = financialsPermitted ? ` | ${t('Gross Profit')}: ${formatTZS(p.profit)}` : '';
-      lines.push(`${idx + 1}. ${p.name} — ${p.units_sold} × | ${formatTZS(p.revenue)}${profitPart}`);
-    });
-    if (byProduct.length > 10) {
-      lines.push(t('...and {count} more item(s)', { count: byProduct.length - 10 }));
-    }
-  } else if (tab === 'inventory' && canSeeInventoryValuation && byCategory.length > 0) {
-    lines.push('----------------------------------------', t('Sales by Category'));
-    byCategory.slice(0, 10).forEach((c, idx) => {
-      lines.push(`${idx + 1}. ${t(c.category_name)} — ${c.units_sold} | ${formatTZS(c.revenue)}`);
-    });
-  } else if (tab === 'employees' && byEmployee.length > 0) {
-    lines.push('----------------------------------------', t('Sales by Employee'));
-    byEmployee.slice(0, 10).forEach((e, idx) => {
-      lines.push(
-        `${idx + 1}. ${e.full_name} (${e.employee_code}) — ${e.transactions_count} | ${formatTZS(e.revenue)} (${t('Cash Collected')}: ${formatTZS(e.cash_collected)})`
-      );
-    });
-  }
-
-  lines.push(
-    '----------------------------------------',
-    `${t('Generated on')}: ${formatDate(new Date().toISOString(), true)}`,
-    'DIGITAL STORE MANAGEMENT PORTAL'
-  );
-  return lines.join('\n');
-}
-
 export function ReportsScreen({ user, settings }) {
   const { t } = useLanguage();
   const isAdmin = (user?.role_slugs || []).includes('owner');
   const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(false);
   const [startDate, setStartDate] = useState(
     new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().slice(0, 10)
   );
   const [endDate, setEndDate] = useState(new Date().toISOString().slice(0, 10));
   const [tab, setTab] = useState('sales');
   const [error, setError] = useState(null);
+  const [actionFeedback, setActionFeedback] = useState('');
   const [showShareModal, setShowShareModal] = useState(false);
+  const [shareScope, setShareScope] = useState('full');
   const [shareFeedback, setShareFeedback] = useState('');
-  const [copiedReport, setCopiedReport] = useState(false);
+  const [sharingPdf, setSharingPdf] = useState(false);
 
   useEffect(() => {
-    if (!isAdmin && tab === 'inventory') {
+    if (!isAdmin && (tab === 'inventory' || tab === 'finance')) {
       setTab('sales');
     }
   }, [isAdmin, tab]);
 
   const loadReports = async (reportType = 'overview') => {
     setError(null);
+    setLoading(true);
     try {
       const res = await apiRequest(
         `/reports?type=${reportType}&start_date=${startDate}&end_date=${endDate}`
@@ -1091,165 +1031,232 @@ export function ReportsScreen({ user, settings }) {
       setData(res);
     } catch (err) {
       setError(err.message);
+    } finally {
+      setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadReports(tab === 'finance' ? 'financial' : 'overview');
-  }, [tab, startDate, endDate]);
+    loadReports(tab === 'finance' && isAdmin ? 'financial' : 'overview');
+  }, [tab, startDate, endDate, isAdmin]);
 
-  const summary = data?.summary || {};
-  const canSeeInventoryValuation = isAdmin && data?.inventory_valuation_permitted !== false;
-  const byCategory = canSeeInventoryValuation ? data?.sales_by_category || [] : [];
-  const byProduct = data?.sales_by_product || [];
-  const byEmployee = data?.sales_by_employee || [];
-  const byProductPg = usePagination(byProduct, 5, `${startDate}|${endDate}`);
-  const byCategoryPg = usePagination(byCategory, 5, `${startDate}|${endDate}`);
-  const byEmployeePg = usePagination(byEmployee, 5, `${startDate}|${endDate}`);
-
-  const shareReportTitle = t(
-    'KAMPANGO PHONES AND ELECTRONICS — Financial & Operational Report ({start} to {end})',
-    { start: startDate, end: endDate }
+  const canSeeInventoryValuation = Boolean(
+    isAdmin && data?.inventory_valuation_permitted !== false && data?.inventory_report
   );
-  const shareReportText = buildShareableReportText({
-    settings,
+  const canSeeProfitLoss = Boolean(
+    isAdmin && data?.financials_permitted && data?.profit_loss_report
+  );
+
+  // 1. Sales & Products datasets (ONLY sold & credited items)
+  const salesDaily = data?.sales_report?.daily_sales || [];
+  const cashProductsDaily = data?.sales_report?.cash_products_daily || [];
+  const creditProductsDaily = data?.sales_report?.credit_products_daily || [];
+
+  const salesTotals = {
+    transactions: salesDaily.reduce((s, r) => s + Number(r.transactions_count || 0), 0),
+    cash: salesDaily.reduce((s, r) => s + Number(r.cash_sales_total || 0), 0),
+    credit: salesDaily.reduce((s, r) => s + Number(r.credit_sales_total || 0), 0),
+    creditPaid: salesDaily.reduce((s, r) => s + Number(r.credit_paid_total || 0), 0),
+    creditRemaining: salesDaily.reduce((s, r) => s + Number(r.credit_remaining_total || 0), 0),
+    grandTotal: salesDaily.reduce((s, r) => s + Number(r.day_total || 0), 0),
+    cashQty: cashProductsDaily.reduce((s, r) => s + Number(r.qty_sold || 0), 0),
+    cashProductsTotal: cashProductsDaily.reduce((s, r) => s + Number(r.cash_total || 0), 0),
+    creditQty: creditProductsDaily.reduce((s, r) => s + Number(r.qty_sold || 0), 0),
+    creditLineTotal: creditProductsDaily.reduce((s, r) => s + Number(r.line_total || 0), 0),
+    creditLinePaid: creditProductsDaily.reduce((s, r) => s + Number(r.amount_paid || 0), 0),
+    creditLineRemaining: creditProductsDaily.reduce((s, r) => s + Number(r.amount_remaining || 0), 0),
+  };
+
+  // 2. Sales by Employee & Admin datasets
+  const empDaily = data?.employee_report?.daily_sales || [];
+  const empProducts = data?.employee_report?.products_daily || [];
+  const empTotals = {
+    sellersCount: new Set(empDaily.map((r) => r.user_id)).size,
+    transactions: empDaily.reduce((s, r) => s + Number(r.transactions_count || 0), 0),
+    cash: empDaily.reduce((s, r) => s + Number(r.cash_sales || 0), 0),
+    credit: empDaily.reduce((s, r) => s + Number(r.credit_sales || 0), 0),
+    creditPaid: empDaily.reduce((s, r) => s + Number(r.credit_paid || 0), 0),
+    creditRemaining: empDaily.reduce((s, r) => s + Number(r.credit_remaining || 0), 0),
+    totalSales: empDaily.reduce((s, r) => s + Number(r.total_sales || 0), 0),
+    productsQty: empProducts.reduce((s, r) => s + Number(r.qty_sold || 0), 0),
+    productsAmount: empProducts.reduce((s, r) => s + Number(r.total_amount || 0), 0),
+  };
+
+  // 3. Expenses Report datasets
+  const expDaily = data?.expenses_report?.daily_totals || [];
+  const expEntries = data?.expenses_report?.entries || [];
+  const expTotals = data?.expenses_report?.totals || {
+    entries_count: 0,
+    days_count: 0,
+    grand_total: 0,
+  };
+
+  // 4. Inventory & Valuation datasets (Admin only)
+  const invItems = canSeeInventoryValuation ? data?.inventory_report?.items || [] : [];
+  const invCategories = canSeeInventoryValuation ? data?.inventory_report?.by_category || [] : [];
+  const invTotals = canSeeInventoryValuation
+    ? data?.inventory_report?.totals || {}
+    : {};
+
+  // 5. Profit & Loss datasets (Admin only)
+  const plProducts = canSeeProfitLoss ? data?.profit_loss_report?.by_product || [] : [];
+  const plTotals = canSeeProfitLoss ? data?.profit_loss_report?.totals || {} : {};
+  const plRevenueSum = plProducts.reduce((s, r) => s + Number(r.revenue || 0), 0);
+  const plCogsSum = plProducts.reduce((s, r) => s + Number(r.cogs || 0), 0);
+  const plQtySum = plProducts.reduce((s, r) => s + Number(r.qty_sold || 0), 0);
+
+  const filterKey = `${startDate}|${endDate}|${tab}`;
+  const salesDailyPg = usePagination(salesDaily, 5, filterKey);
+  const cashProductsPg = usePagination(cashProductsDaily, 5, filterKey);
+  const creditProductsPg = usePagination(creditProductsDaily, 5, filterKey);
+  const empDailyPg = usePagination(empDaily, 5, filterKey);
+  const empProductsPg = usePagination(empProducts, 5, filterKey);
+  const expDailyPg = usePagination(expDaily, 5, filterKey);
+  const expEntriesPg = usePagination(expEntries, 5, filterKey);
+  const invItemsPg = usePagination(invItems, 5, filterKey);
+  const invCategoriesPg = usePagination(invCategories, 5, filterKey);
+  const plProductsPg = usePagination(plProducts, 5, filterKey);
+
+  const visibleTabs = [
+    { id: 'sales', label: 'Sales & Products' },
+    { id: 'employees', label: 'Sales by Employee' },
+    { id: 'expenses', label: 'Expenses Report' },
+    ...(isAdmin ? [{ id: 'inventory', label: 'Inventory & Valuation' }] : []),
+    ...(isAdmin ? [{ id: 'finance', label: 'Profit & Loss' }] : []),
+  ];
+
+  const activeTabLabel =
+    visibleTabs.find((item) => item.id === tab)?.label || 'Sales & Products';
+
+  const pdfPayloadOptions = {
+    reportData: data,
+    scope: shareScope,
+    activeTab: tab,
     startDate,
     endDate,
-    tab: !canSeeInventoryValuation && tab === 'inventory' ? 'sales' : tab,
-    summary,
-    byProduct,
-    byCategory,
-    byEmployee,
-    financialsPermitted: Boolean(data?.financials_permitted),
-    canSeeInventoryValuation,
+    settings,
+    isAdmin,
     t,
-  });
+  };
 
-  const handleCopyReportText = async () => {
+  const handleSharePdf = async () => {
+    if (!data) return;
+    setSharingPdf(true);
+    setShareFeedback('');
     try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(shareReportText);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = shareReportText;
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
+      const result = await shareBusinessReportPdf(pdfPayloadOptions);
+      if (result.status === 'shared') {
+        setShareFeedback(
+          t('PDF report shared successfully ({pages} page(s)): {filename}', {
+            pages: result.pageCount,
+            filename: result.filename,
+          })
+        );
+      } else if (result.status === 'downloaded_fallback') {
+        setShareFeedback(
+          t('PDF downloaded ({filename}). Your browser does not support direct file sharing — attach the downloaded PDF in WhatsApp or Email.', {
+            filename: result.filename,
+          })
+        );
       }
-      setCopiedReport(true);
-      setShareFeedback(t('Report summary copied to clipboard!'));
-      setTimeout(() => {
-        setCopiedReport(false);
-        setShareFeedback('');
-      }, 3000);
     } catch {
-      setShareFeedback(t('Could not copy report automatically. Please select and copy the text below.'));
+      setShareFeedback(t('Could not share PDF report. Please use Download PDF instead.'));
+    } finally {
+      setSharingPdf(false);
     }
   };
 
-  const handleNativeShareReport = async () => {
-    if (typeof navigator !== 'undefined' && navigator.share) {
-      try {
-        await navigator.share({
-          title: shareReportTitle,
-          text: shareReportText,
-        });
-        setShareFeedback(t('Report shared successfully!'));
-        setTimeout(() => setShareFeedback(''), 3000);
-        return;
-      } catch (err) {
-        if (err?.name === 'AbortError') return;
-      }
-    }
-    await handleCopyReportText();
-  };
-
-  const handleWhatsAppShareReport = () => {
-    const url = `https://wa.me/?text=${encodeURIComponent(shareReportText)}`;
-    window.open(url, '_blank', 'noopener,noreferrer');
-  };
-
-  const handleEmailShareReport = () => {
-    const mailto = `mailto:?subject=${encodeURIComponent(shareReportTitle)}&body=${encodeURIComponent(shareReportText)}`;
-    window.location.href = mailto;
-  };
-
-  const handleExportExcel = () => {
-    const cols = [
-      { label: t('SKU'), accessor: 'sku' },
-      { label: t('Product Name'), accessor: 'name' },
-      { label: t('Category'), accessor: (row) => t(row.category_name) },
-      ...(canSeeInventoryValuation ? [{ label: t('Current Stock'), accessor: 'current_stock' }] : []),
-      { label: t('Units Sold'), accessor: 'units_sold' },
-      { label: t('Revenue (TZS)'), accessor: 'revenue' },
-      ...(data?.financials_permitted
-        ? [
-            { label: t('COGS (TZS)'), accessor: 'cogs' },
-            { label: t('Gross Profit (TZS)'), accessor: 'profit' },
-          ]
-        : []),
-    ];
-    exportToCsv(`KAMPANGO_Product_Sales_${startDate}_to_${endDate}.csv`, byProduct, cols);
-  };
-
-  const handleExportPdf = () => {
-    printHtmlDocument(
-      shareReportTitle,
-      `
-      <div class="header">
-        <h2>${t('BUSINESS & FINANCIAL REPORT')}</h2>
-        <p>${t('Period: {start} to {end}', { start: startDate, end: endDate })}</p>
-      </div>
-      <table>
-        <tr><th>${t('Sales Revenue (Net of Discounts)')}</th><td class="text-right"><strong>${formatTZS(
-          summary.sales_revenue
-        )}</strong></td></tr>
-        ${
-          data?.financials_permitted
-            ? `
-        <tr><th>${t('Cost of Goods Sold (COGS)')}</th><td class="text-right">${formatTZS(summary.cogs)}</td></tr>
-        <tr><th>${t('Gross Profit')}</th><td class="text-right"><strong>${formatTZS(
-          summary.gross_profit
-        )}</strong></td></tr>
-        <tr><th>${t('Operating Expenses')}</th><td class="text-right">${formatTZS(
-          summary.operating_expenses
-        )}</td></tr>
-        <tr><th>${t('Net Profit')}</th><td class="text-right"><strong>${formatTZS(
-          summary.net_profit
-        )}</strong></td></tr>`
-            : ''
-        }
-        <tr><th>${t('Cash Collected (Sales + Debt Repayments)')}</th><td class="text-right">${formatTZS(
-          summary.cash_collected
-        )}</td></tr>
-        <tr><th>${t('Accounts Receivable (Customer Debts)')}</th><td class="text-right">${formatTZS(
-          summary.accounts_receivable
-        )}</td></tr>
-        ${
-          canSeeInventoryValuation
-            ? `<tr><th>${t('Inventory Cost Value')}</th><td class="text-right">${formatTZS(
-                summary.inventory_cost_value
-              )}</td></tr>`
-            : ''
-        }
-        <tr><th>${t('Accounts Payable (Supplier Balances)')}</th><td class="text-right">${formatTZS(
-          summary.accounts_payable
-        )}</td></tr>
-      </table>
-      `
+  const handleDownloadPdf = () => {
+    if (!data) return;
+    const result = downloadBusinessReportPdf(pdfPayloadOptions);
+    setShareFeedback(
+      t('PDF report downloaded ({pages} page(s)): {filename}', {
+        pages: result.pageCount,
+        filename: result.filename,
+      })
     );
   };
 
+  const handlePreviewPdf = () => {
+    if (!data) return;
+    openBusinessReportPdfPreview(pdfPayloadOptions);
+  };
+
+  const handleExportExcel = () => {
+    if (!data) return;
+    const result = exportReportToExcel({
+      tab,
+      data,
+      startDate,
+      endDate,
+      settings,
+      isAdmin,
+      t,
+    });
+    if (result) {
+      setActionFeedback(
+        t('Excel report exported ({sheets} sheet(s)): {filename}', {
+          sheets: result.sheetCount,
+          filename: result.filename,
+        })
+      );
+      setTimeout(() => setActionFeedback(''), 4000);
+    }
+  };
+
+  const pdfSectionsChecklist = [
+    {
+      id: 'sales',
+      title: t('Sales & Products'),
+      desc: t('Daily sales totals, cash-only sold products, and credit sales (paid & remaining)'),
+    },
+    {
+      id: 'employees',
+      title: t('Sales by Employee'),
+      desc: t('Daily cash & credit sales and products sold by Employees & Admin'),
+    },
+    {
+      id: 'expenses',
+      title: t('Expenses Report'),
+      desc: t('Daily expense totals, cumulative total up to {date}, and detailed entries', { date: endDate }),
+    },
+    ...(canSeeInventoryValuation
+      ? [
+          {
+            id: 'inventory',
+            title: t('Inventory & Valuation'),
+            desc: t('Warehouse stock quantities, stock valuation, and sold vs remaining by product & category'),
+          },
+        ]
+      : []),
+    ...(canSeeProfitLoss
+      ? [
+          {
+            id: 'finance',
+            title: t('Profit & Loss'),
+            desc: t('Profit & loss per product, grand totals, and overall business net P&L'),
+          },
+        ]
+      : []),
+  ];
+
+  const includedChecklist =
+    shareScope === 'full'
+      ? pdfSectionsChecklist
+      : pdfSectionsChecklist.filter((s) => s.id === tab);
+
   return (
     <div className="space-y-5">
+      {/* Header & Controls — Export PDF removed; Share Report shares a genuine PDF document */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-extrabold text-slate-900">{t('Reports & Financial Analytics')}</h1>
+          <h1 className="text-xl font-extrabold text-slate-900">
+            {t('Reports & Financial Analytics')}
+          </h1>
           <p className="text-xs text-slate-500">
             {isAdmin
-              ? t('Sales, Inventory, Customer, Supplier, and P&L statements with PDF, Excel & instant sharing')
-              : t('Sales, Customer, and Employee operational reports with PDF, Excel & instant sharing')}
+              ? t('Sales, Employee, Expenses, Inventory & Profit/Loss reports with PDF sharing & Excel export')
+              : t('Sales, Employee, and Expenses operational reports with PDF sharing & Excel export')}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -1270,42 +1277,52 @@ export function ReportsScreen({ user, settings }) {
           <button
             type="button"
             onClick={() => {
+              setShareScope('full');
               setShareFeedback('');
               setShowShareModal(true);
             }}
-            disabled={!data}
+            disabled={!data || loading}
             className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold shadow-sm transition"
           >
-            <Share2 className="w-3.5 h-3.5" /> {t('Share Report')}
-          </button>
-          <button
-            type="button"
-            onClick={handleExportPdf}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold"
-          >
-            <Printer className="w-3.5 h-3.5" /> {t('Export PDF')}
+            <Share2 className="w-3.5 h-3.5" /> {t('Share Report (PDF)')}
           </button>
           <button
             type="button"
             onClick={handleExportExcel}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold"
+            disabled={!data || loading}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold shadow-sm transition"
           >
-            <FileSpreadsheet className="w-3.5 h-3.5" /> {t('Export Excel (CSV)')}
+            <FileSpreadsheet className="w-3.5 h-3.5" /> {t('Export Excel')}
           </button>
         </div>
       </div>
 
-      {/* Share Report Modal */}
+      {actionFeedback && (
+        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center justify-between gap-2">
+          <span>{actionFeedback}</span>
+          <button
+            type="button"
+            onClick={() => setActionFeedback('')}
+            className="text-emerald-700 hover:text-emerald-900"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Share Report (PDF Document Only — No Plain Text) Modal */}
       {showShareModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
           <div className="bg-white rounded-2xl p-6 max-w-lg w-full shadow-2xl space-y-4">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-3">
                 <div className="w-10 h-10 rounded-xl bg-blue-100 text-blue-700 flex items-center justify-center shrink-0">
-                  <Share2 className="w-5 h-5" />
+                  <FileText className="w-5 h-5" />
                 </div>
                 <div>
-                  <h3 className="text-sm font-extrabold text-slate-900">{t('Share Report')}</h3>
+                  <h3 className="text-sm font-extrabold text-slate-900">
+                    {t('Share Report as PDF')}
+                  </h3>
                   <p className="text-xs text-slate-500">
                     {t('Period: {start} to {end}', { start: startDate, end: endDate })}
                   </p>
@@ -1327,74 +1344,103 @@ export function ReportsScreen({ user, settings }) {
               </div>
             )}
 
-            <div>
-              <label className="block text-[11px] font-bold text-slate-600 mb-1.5">
-                {t('Report Summary Preview')}
-              </label>
-              <textarea
-                readOnly
-                rows={10}
-                value={shareReportText}
-                className="w-full p-3 rounded-xl border border-slate-200 bg-slate-50 text-[11px] font-mono text-slate-800 resize-none focus:outline-none"
-              />
+            {/* Scope Selector: Full Report PDF (Default) vs Current Tab PDF */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShareScope('full')}
+                className={`p-3 rounded-xl border text-left transition ${
+                  shareScope === 'full'
+                    ? 'border-blue-600 bg-blue-50/70 ring-1 ring-blue-600'
+                    : 'border-slate-200 hover:border-slate-300 bg-white'
+                }`}
+              >
+                <p className="text-xs font-extrabold text-slate-900">
+                  {t('Full Report (PDF)')}
+                </p>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  {t('All permitted report sections in one organized PDF file')}
+                </p>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShareScope('current')}
+                className={`p-3 rounded-xl border text-left transition ${
+                  shareScope === 'current'
+                    ? 'border-blue-600 bg-blue-50/70 ring-1 ring-blue-600'
+                    : 'border-slate-200 hover:border-slate-300 bg-white'
+                }`}
+              >
+                <p className="text-xs font-extrabold text-slate-900">
+                  {t('Current Tab Only (PDF)')}
+                </p>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  {t(activeTabLabel)}
+                </p>
+              </button>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {/* PDF Contents Checklist */}
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2">
+              <p className="text-[11px] font-extrabold text-slate-700 uppercase tracking-wide">
+                {t('Sections Included in PDF Document')}
+              </p>
+              <ul className="space-y-1.5">
+                {includedChecklist.map((sec, idx) => (
+                  <li key={sec.id} className="flex items-start gap-2 text-xs">
+                    <span className="w-5 h-5 rounded-full bg-blue-600 text-white text-[10px] font-bold flex items-center justify-center shrink-0 mt-0.5">
+                      {idx + 1}
+                    </span>
+                    <div>
+                      <p className="font-bold text-slate-900">{sec.title}</p>
+                      <p className="text-[11px] text-slate-500">{sec.desc}</p>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            {/* Pure PDF Actions */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <button
                 type="button"
-                onClick={handleWhatsAppShareReport}
+                onClick={handleSharePdf}
+                disabled={sharingPdf}
+                className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs font-bold transition"
+              >
+                <Share2 className="w-3.5 h-3.5 shrink-0" />
+                {sharingPdf ? t('Preparing PDF...') : t('Share PDF Document')}
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadPdf}
                 className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition"
               >
-                <MessageCircle className="w-3.5 h-3.5 shrink-0" /> {t('WhatsApp')}
+                <Download className="w-3.5 h-3.5 shrink-0" /> {t('Download PDF')}
               </button>
               <button
                 type="button"
-                onClick={handleNativeShareReport}
-                className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition"
-              >
-                <Share2 className="w-3.5 h-3.5 shrink-0" /> {t('Share')}
-              </button>
-              <button
-                type="button"
-                onClick={handleEmailShareReport}
+                onClick={handlePreviewPdf}
                 className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-bold transition"
               >
-                <Mail className="w-3.5 h-3.5 shrink-0" /> {t('Email')}
-              </button>
-              <button
-                type="button"
-                onClick={handleCopyReportText}
-                className="inline-flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-700 text-xs font-bold transition"
-              >
-                {copiedReport ? (
-                  <>
-                    <Check className="w-3.5 h-3.5 shrink-0" /> {t('Copied!')}
-                  </>
-                ) : (
-                  <>
-                    <Copy className="w-3.5 h-3.5 shrink-0" /> {t('Copy')}
-                  </>
-                )}
+                <Eye className="w-3.5 h-3.5 shrink-0" /> {t('Preview PDF')}
               </button>
             </div>
           </div>
         </div>
       )}
 
-      {/* Report Tabs (Inventory & Valuation is strictly Admin-only) */}
+      {/* 5 Strictly Non-Duplicating Report Tabs */}
       <div className="flex gap-2 border-b border-slate-200 overflow-x-auto">
-        {[
-          { id: 'sales', label: 'Sales & Products' },
-          ...(isAdmin ? [{ id: 'inventory', label: 'Inventory & Valuation' }] : []),
-          { id: 'employees', label: 'Sales by Employee' },
-          { id: 'finance', label: 'Financial P&L Statement' },
-        ].map((tabItem) => (
+        {visibleTabs.map((tabItem) => (
           <button
             key={tabItem.id}
             type="button"
             onClick={() => setTab(tabItem.id)}
-            className={`px-4 py-2.5 text-xs font-bold border-b-2 whitespace-nowrap ${
-              tab === tabItem.id ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-500'
+            className={`px-4 py-2.5 text-xs font-bold border-b-2 whitespace-nowrap transition ${
+              tab === tabItem.id
+                ? 'border-blue-600 text-blue-600'
+                : 'border-transparent text-slate-500 hover:text-slate-800'
             }`}
           >
             {t(tabItem.label)}
@@ -1406,165 +1452,1112 @@ export function ReportsScreen({ user, settings }) {
         <div className="p-6 rounded-2xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold">
           {t(error)}
         </div>
+      ) : loading && !data ? (
+        <div className="p-8 rounded-2xl bg-white border border-slate-200 text-center text-xs text-slate-500 font-semibold">
+          {t('Loading report data...')}
+        </div>
       ) : (
         <>
-          {/* Summary KPI Row */}
-          <div className={`grid grid-cols-1 sm:grid-cols-2 ${canSeeInventoryValuation ? 'md:grid-cols-4' : 'md:grid-cols-3'} gap-4`}>
-            <div className="bg-white rounded-2xl border border-slate-200 p-4">
-              <p className="text-xs text-slate-500">{t('Net Sales Revenue')}</p>
-              <p className="text-lg font-extrabold text-blue-600 mt-1">
-                {formatTZS(summary.sales_revenue)}
-              </p>
-            </div>
-            <div className="bg-white rounded-2xl border border-slate-200 p-4">
-              <p className="text-xs text-slate-500">{t('Total Cash Collected')}</p>
-              <p className="text-lg font-extrabold text-emerald-600 mt-1">
-                {formatTZS(summary.cash_collected)}
-              </p>
-            </div>
-            <div className="bg-white rounded-2xl border border-slate-200 p-4">
-              <p className="text-xs text-slate-500">{t('Accounts Receivable (AR)')}</p>
-              <p className="text-lg font-extrabold text-red-600 mt-1">
-                {formatTZS(summary.accounts_receivable)}
-              </p>
-            </div>
-            {canSeeInventoryValuation && (
-              <div className="bg-white rounded-2xl border border-slate-200 p-4">
-                <p className="text-xs text-slate-500">{t('Inventory Cost Value')}</p>
-                <p className="text-lg font-extrabold text-slate-900 mt-1">
-                  {formatTZS(summary.inventory_cost_value)}
-                </p>
-              </div>
-            )}
-          </div>
-
-          {tab === 'finance' && data?.financials_permitted && (
-            <div className="bg-white rounded-2xl border border-slate-200 p-6 shadow-sm space-y-3 text-sm">
-              <h2 className="text-base font-extrabold text-slate-900 border-b border-slate-100 pb-3">
-                {t('Income & Profit Statement (SRS Section 6 Accounting Rules)')}
-              </h2>
-              <div className="flex justify-between py-2 border-b border-slate-100">
-                <span>{t('Gross Sales:')}</span>
-                <span className="font-bold">{formatTZS(summary.gross_sales)}</span>
-              </div>
-              <div className="flex justify-between py-2 border-b border-slate-100 text-amber-700">
-                <span>{t('Less: Authorized Discounts:')}</span>
-                <span className="font-bold">-{formatTZS(summary.total_discounts)}</span>
-              </div>
-              <div className="flex justify-between py-2 border-b border-slate-100 font-bold text-slate-900">
-                <span>{t('Net Sales Revenue (Excludes Debt Repayments):')}</span>
-                <span>{formatTZS(summary.sales_revenue)}</span>
-              </div>
-              <div className="flex justify-between py-2 border-b border-slate-100 text-slate-600">
-                <span>{t('Less: Cost of Goods Sold (COGS at Preserved Historical Unit Cost):')}</span>
-                <span className="font-bold">-{formatTZS(summary.cogs)}</span>
-              </div>
-              <div className="flex justify-between py-2.5 bg-emerald-50/70 px-3 rounded-xl font-extrabold text-emerald-800">
-                <span>{t('Gross Profit (Net Sales − COGS):')}</span>
-                <span>{formatTZS(summary.gross_profit)}</span>
-              </div>
-              <div className="flex justify-between py-2 border-b border-slate-100 text-amber-800">
-                <span>{t('Less: Operating Expenses (Separated from Inventory Purchases):')}</span>
-                <span className="font-bold">-{formatTZS(summary.operating_expenses)}</span>
-              </div>
-              <div className="flex justify-between py-3 bg-blue-600 text-white px-4 rounded-xl text-base font-extrabold">
-                <span>{t('Net Profit (Gross Profit − Operating Expenses):')}</span>
-                <span>{formatTZS(summary.net_profit)}</span>
-              </div>
-            </div>
-          )}
-
+          {/* ============================================================== */}
+          {/* TAB 1: SALES & PRODUCTS (ONLY SOLD & CREDITED ITEMS BY DAY)    */}
+          {/* ============================================================== */}
           {tab === 'sales' && (
-            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-              <div className="table-region" tabIndex={0} role="region" aria-label={t('Product sales report')}>
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
-                    <th className="py-3 px-4 text-left font-bold">{t('Product')}</th>
-                    <th className="py-3 px-4 text-left font-bold">{t('Category')}</th>
-                    <th className="py-3 px-4 text-center font-bold">{t('Units Sold')}</th>
-                    <th className="py-3 px-4 text-right font-bold">{t('Revenue')}</th>
-                    {data?.financials_permitted && (
-                      <th className="py-3 px-4 text-right font-bold">{t('Gross Profit')}</th>
-                    )}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {byProductPg.pageItems.map((p) => (
-                    <tr key={p.id}>
-                      <td className="py-3 px-4 font-bold text-slate-900">{p.name}</td>
-                      <td className="py-3 px-4 text-slate-500">{t(p.category_name)}</td>
-                      <td className="py-3 px-4 text-center font-bold">{p.units_sold}</td>
-                      <td className="py-3 px-4 text-right font-bold">{formatTZS(p.revenue)}</td>
-                      {data?.financials_permitted && (
-                        <td className="py-3 px-4 text-right font-bold text-emerald-600">
-                          {formatTZS(p.profit)}
-                        </td>
+            <div className="space-y-5">
+              {/* Tab-Specific KPI Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Total Period Sales')}</p>
+                  <p className="text-lg font-extrabold text-blue-600 mt-1">
+                    {formatTZS(salesTotals.grandTotal)}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {t('{count} completed sale(s)', { count: salesTotals.transactions })}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Cash-Only Sales')}</p>
+                  <p className="text-lg font-extrabold text-emerald-600 mt-1">
+                    {formatTZS(salesTotals.cash)}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {t('{qty} unit(s) sold by cash', { qty: formatQtyNumber(salesTotals.cashQty) })}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Credit Sales (Paid)')}</p>
+                  <p className="text-lg font-extrabold text-amber-700 mt-1">
+                    {formatTZS(salesTotals.credit)}
+                  </p>
+                  <p className="text-[11px] text-emerald-600 font-semibold mt-0.5">
+                    {t('Paid: {amount}', { amount: formatTZS(salesTotals.creditPaid) })}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Credit Remaining')}</p>
+                  <p className="text-lg font-extrabold text-red-600 mt-1">
+                    {formatTZS(salesTotals.creditRemaining)}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {t('Unpaid balance from period credit sales')}
+                  </p>
+                </div>
+              </div>
+
+              {/* 1A: Daily Sales Totals by Day */}
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/70">
+                  <h2 className="text-xs font-extrabold text-slate-900">
+                    {t('Daily Sales Totals by Day')}
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    {t('Total sales recorded for each day with cash and credit breakdown')}
+                  </p>
+                </div>
+                <div className="table-region" tabIndex={0} role="region" aria-label={t('Daily Sales Totals by Day')}>
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                        <th className="py-3 px-4 text-left font-bold">{t('Date')}</th>
+                        <th className="py-3 px-4 text-center font-bold">{t('Sales Count')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Cash Sales')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Credit Sales')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Credit Paid')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Credit Remaining')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Daily Total')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {salesDailyPg.pageItems.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="py-8 text-center text-slate-400">
+                            {t('No sales recorded in this period.')}
+                          </td>
+                        </tr>
+                      ) : (
+                        salesDailyPg.pageItems.map((row) => (
+                          <tr key={row.sale_day}>
+                            <td className="py-3 px-4 font-bold text-slate-900 whitespace-nowrap">
+                              {formatDate(row.sale_day)}
+                            </td>
+                            <td className="py-3 px-4 text-center font-semibold">
+                              {row.transactions_count}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-emerald-700 whitespace-nowrap">
+                              {formatTZS(row.cash_sales_total)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-semibold text-amber-700 whitespace-nowrap">
+                              {formatTZS(row.credit_sales_total)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-semibold text-emerald-600 whitespace-nowrap">
+                              {formatTZS(row.credit_paid_total)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-red-600 whitespace-nowrap">
+                              {formatTZS(row.credit_remaining_total)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-extrabold text-slate-900 whitespace-nowrap">
+                              {formatTZS(row.day_total)}
+                            </td>
+                          </tr>
+                        ))
                       )}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+                    </tbody>
+                    {salesDaily.length > 0 && (
+                      <tfoot>
+                        <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-extrabold text-slate-900">
+                          <td className="py-3 px-4">{t('GRAND TOTAL')}</td>
+                          <td className="py-3 px-4 text-center">{salesTotals.transactions}</td>
+                          <td className="py-3 px-4 text-right text-emerald-700 whitespace-nowrap">
+                            {formatTZS(salesTotals.cash)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-amber-700 whitespace-nowrap">
+                            {formatTZS(salesTotals.credit)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-emerald-600 whitespace-nowrap">
+                            {formatTZS(salesTotals.creditPaid)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-red-600 whitespace-nowrap">
+                            {formatTZS(salesTotals.creditRemaining)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-blue-700 whitespace-nowrap">
+                            {formatTZS(salesTotals.grandTotal)}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+                <Pagination {...salesDailyPg.paginationProps} />
               </div>
-              <Pagination {...byProductPg.paginationProps} />
+
+              {/* 1B: Products Sold by Cash Only (By Day) */}
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-100 bg-emerald-50/50">
+                  <h2 className="text-xs font-extrabold text-emerald-900">
+                    {t('Products Sold by Cash Only (By Day)')}
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    {t('Only products sold for full cash are listed; unsold items are excluded.')}
+                  </p>
+                </div>
+                <div className="table-region" tabIndex={0} role="region" aria-label={t('Products Sold by Cash Only (By Day)')}>
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                        <th className="py-3 px-4 text-left font-bold">{t('Date')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Product')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Category')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Qty Sold')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Cash Total')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {cashProductsPg.pageItems.length === 0 ? (
+                        <tr>
+                          <td colSpan={5} className="py-8 text-center text-slate-400">
+                            {t('No cash-only product sales recorded in this period.')}
+                          </td>
+                        </tr>
+                      ) : (
+                        cashProductsPg.pageItems.map((item, idx) => (
+                          <tr key={`${item.sale_day}-${item.product_id}-${idx}`}>
+                            <td className="py-3 px-4 font-semibold text-slate-700 whitespace-nowrap">
+                              {formatDate(item.sale_day)}
+                            </td>
+                            <td className="py-3 px-4">
+                              <p className="font-bold text-slate-900">{item.product_name}</p>
+                              <p className="text-[10px] text-slate-400">{item.sku}</p>
+                            </td>
+                            <td className="py-3 px-4 text-slate-500">{t(item.category_name)}</td>
+                            <td className="py-3 px-4 text-right font-bold whitespace-nowrap">
+                              {formatQtyWithUnit(item.qty_sold, item.unit)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-extrabold text-emerald-700 whitespace-nowrap">
+                              {formatTZS(item.cash_total)}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                    {cashProductsDaily.length > 0 && (
+                      <tfoot>
+                        <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-extrabold text-slate-900">
+                          <td className="py-3 px-4" colSpan={3}>{t('GRAND TOTAL')}</td>
+                          <td className="py-3 px-4 text-right">{formatQtyNumber(salesTotals.cashQty)}</td>
+                          <td className="py-3 px-4 text-right text-emerald-700 whitespace-nowrap">
+                            {formatTZS(salesTotals.cashProductsTotal)}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+                <Pagination {...cashProductsPg.paginationProps} />
+              </div>
+
+              {/* 1C: Products Sold on Credit (By Day) — Showing Paid & Remaining */}
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-100 bg-amber-50/60">
+                  <h2 className="text-xs font-extrabold text-amber-900">
+                    {t('Products Sold on Credit (By Day)')}
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    {t('Credit products showing amount already paid and remaining balance per item')}
+                  </p>
+                </div>
+                <div className="table-region" tabIndex={0} role="region" aria-label={t('Products Sold on Credit (By Day)')}>
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                        <th className="py-3 px-4 text-left font-bold">{t('Date')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Receipt #')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Customer')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Product')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Qty')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Credit Total')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Amount Paid')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Balance Remaining')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {creditProductsPg.pageItems.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="py-8 text-center text-slate-400">
+                            {t('No credit sales recorded in this period.')}
+                          </td>
+                        </tr>
+                      ) : (
+                        creditProductsPg.pageItems.map((item, idx) => (
+                          <tr key={`${item.sale_id}-${item.product_id}-${idx}`}>
+                            <td className="py-3 px-4 font-semibold text-slate-700 whitespace-nowrap">
+                              {formatDate(item.sale_day)}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-[11px] font-bold text-blue-700 whitespace-nowrap">
+                              {item.receipt_number}
+                            </td>
+                            <td className="py-3 px-4 font-semibold text-slate-800">
+                              {t(item.customer_name)}
+                            </td>
+                            <td className="py-3 px-4">
+                              <p className="font-bold text-slate-900">{item.product_name}</p>
+                              <p className="text-[10px] text-slate-400">{t(item.category_name)}</p>
+                            </td>
+                            <td className="py-3 px-4 text-right font-semibold whitespace-nowrap">
+                              {formatQtyWithUnit(item.qty_sold, item.unit)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-slate-900 whitespace-nowrap">
+                              {formatTZS(item.line_total)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-emerald-600 whitespace-nowrap">
+                              {formatTZS(item.amount_paid)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-extrabold text-red-600 whitespace-nowrap">
+                              {formatTZS(item.amount_remaining)}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                    {creditProductsDaily.length > 0 && (
+                      <tfoot>
+                        <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-extrabold text-slate-900">
+                          <td className="py-3 px-4" colSpan={4}>{t('GRAND TOTAL')}</td>
+                          <td className="py-3 px-4 text-right">{formatQtyNumber(salesTotals.creditQty)}</td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            {formatTZS(salesTotals.creditLineTotal)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-emerald-700 whitespace-nowrap">
+                            {formatTZS(salesTotals.creditLinePaid)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-red-600 whitespace-nowrap">
+                            {formatTZS(salesTotals.creditLineRemaining)}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+                <Pagination {...creditProductsPg.paginationProps} />
+              </div>
             </div>
           )}
 
-          {tab === 'inventory' && canSeeInventoryValuation && (
-            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-              <div className="table-region" tabIndex={0} role="region" aria-label={t('Category sales report')}>
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
-                    <th className="py-3 px-4 text-left font-bold">{t('Category')}</th>
-                    <th className="py-3 px-4 text-center font-bold">{t('Units Sold')}</th>
-                    <th className="py-3 px-4 text-right font-bold">{t('Category Revenue')}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {byCategoryPg.pageItems.map((c) => (
-                    <tr key={c.category_name}>
-                      <td className="py-3 px-4 font-bold text-slate-900">{t(c.category_name)}</td>
-                      <td className="py-3 px-4 text-center font-bold">{c.units_sold}</td>
-                      <td className="py-3 px-4 text-right font-bold">{formatTZS(c.revenue)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              </div>
-              <Pagination {...byCategoryPg.paginationProps} />
-            </div>
-          )}
-
+          {/* ============================================================== */}
+          {/* TAB 2: SALES BY EMPLOYEE & ADMIN (DAILY CASH/CREDIT + ITEMS)   */}
+          {/* ============================================================== */}
           {tab === 'employees' && (
-            <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
-              <div className="table-region" tabIndex={0} role="region" aria-label={t('Employee sales report')}>
-              <table className="w-full text-xs">
-                <thead>
-                  <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
-                    <th className="py-3 px-4 text-left font-bold">{t('Employee')}</th>
-                    <th className="py-3 px-4 text-center font-bold">{t('Completed Sales')}</th>
-                    <th className="py-3 px-4 text-right font-bold">{t('Total Revenue')}</th>
-                    <th className="py-3 px-4 text-right font-bold">{t('Cash Collected')}</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {byEmployeePg.pageItems.map((e) => (
-                    <tr key={e.id}>
-                      <td className="py-3 px-4 font-bold text-slate-900">
-                        {e.full_name} ({e.employee_code})
-                      </td>
-                      <td className="py-3 px-4 text-center font-bold">{e.transactions_count}</td>
-                      <td className="py-3 px-4 text-right font-bold">{formatTZS(e.revenue)}</td>
-                      <td className="py-3 px-4 text-right text-emerald-700 font-bold">
-                        {formatTZS(e.cash_collected)}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <div className="space-y-5">
+              {/* Tab-Specific KPI Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Active Sellers')}</p>
+                  <p className="text-lg font-extrabold text-slate-900 mt-1">
+                    {empTotals.sellersCount}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {t('Employees & Admin with sales')}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Seller Cash Sales')}</p>
+                  <p className="text-lg font-extrabold text-emerald-600 mt-1">
+                    {formatTZS(empTotals.cash)}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Seller Credit Sales')}</p>
+                  <p className="text-lg font-extrabold text-amber-700 mt-1">
+                    {formatTZS(empTotals.credit)}
+                  </p>
+                  <p className="text-[11px] text-red-600 font-semibold mt-0.5">
+                    {t('Remaining: {amount}', { amount: formatTZS(empTotals.creditRemaining) })}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Total Products Sold')}</p>
+                  <p className="text-lg font-extrabold text-blue-600 mt-1">
+                    {formatQtyNumber(empTotals.productsQty)}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {formatTZS(empTotals.totalSales)}
+                  </p>
+                </div>
               </div>
-              <Pagination {...byEmployeePg.paginationProps} />
+
+              {/* 2A: Daily Cash & Credit Sales by Seller */}
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/70">
+                  <h2 className="text-xs font-extrabold text-slate-900">
+                    {t('Cash & Credit Sales by Seller (Daily)')}
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    {t('Daily cash and credit sales performed by each Employee and Admin')}
+                  </p>
+                </div>
+                <div className="table-region" tabIndex={0} role="region" aria-label={t('Cash & Credit Sales by Seller (Daily)')}>
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                        <th className="py-3 px-4 text-left font-bold">{t('Date')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Seller Name')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Role')}</th>
+                        <th className="py-3 px-4 text-center font-bold">{t('Sales Count')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Cash Sales')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Credit Sales')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Credit Paid')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Credit Remaining')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Total Sales')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {empDailyPg.pageItems.length === 0 ? (
+                        <tr>
+                          <td colSpan={9} className="py-8 text-center text-slate-400">
+                            {t('No employee or admin sales recorded in this period.')}
+                          </td>
+                        </tr>
+                      ) : (
+                        empDailyPg.pageItems.map((row, idx) => (
+                          <tr key={`${row.sale_day}-${row.user_id}-${idx}`}>
+                            <td className="py-3 px-4 font-semibold text-slate-700 whitespace-nowrap">
+                              {formatDate(row.sale_day)}
+                            </td>
+                            <td className="py-3 px-4">
+                              <p className="font-bold text-slate-900">{row.full_name}</p>
+                              <p className="text-[10px] text-slate-400">{row.employee_code}</p>
+                            </td>
+                            <td className="py-3 px-4">
+                              <span
+                                className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                  String(row.role_name || '').toLowerCase().includes('admin') ||
+                                  String(row.role_name || '').toLowerCase().includes('owner')
+                                    ? 'bg-blue-100 text-blue-700'
+                                    : 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {t(row.role_name)}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-center font-semibold">
+                              {row.transactions_count}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-emerald-700 whitespace-nowrap">
+                              {formatTZS(row.cash_sales)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-semibold text-amber-700 whitespace-nowrap">
+                              {formatTZS(row.credit_sales)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-semibold text-emerald-600 whitespace-nowrap">
+                              {formatTZS(row.credit_paid)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-red-600 whitespace-nowrap">
+                              {formatTZS(row.credit_remaining)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-extrabold text-slate-900 whitespace-nowrap">
+                              {formatTZS(row.total_sales)}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                    {empDaily.length > 0 && (
+                      <tfoot>
+                        <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-extrabold text-slate-900">
+                          <td className="py-3 px-4" colSpan={3}>{t('GRAND TOTAL')}</td>
+                          <td className="py-3 px-4 text-center">{empTotals.transactions}</td>
+                          <td className="py-3 px-4 text-right text-emerald-700 whitespace-nowrap">
+                            {formatTZS(empTotals.cash)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-amber-700 whitespace-nowrap">
+                            {formatTZS(empTotals.credit)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-emerald-600 whitespace-nowrap">
+                            {formatTZS(empTotals.creditPaid)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-red-600 whitespace-nowrap">
+                            {formatTZS(empTotals.creditRemaining)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-blue-700 whitespace-nowrap">
+                            {formatTZS(empTotals.totalSales)}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+                <Pagination {...empDailyPg.paginationProps} />
+              </div>
+
+              {/* 2B: Products Sold by Employee & Admin (Daily) */}
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/70">
+                  <h2 className="text-xs font-extrabold text-slate-900">
+                    {t('Products Sold by Employee & Admin (Daily)')}
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    {t('Exact products sold each day by every staff member including Admin')}
+                  </p>
+                </div>
+                <div className="table-region" tabIndex={0} role="region" aria-label={t('Products Sold by Employee & Admin (Daily)')}>
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                        <th className="py-3 px-4 text-left font-bold">{t('Date')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Seller Name')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Role')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Product')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Category')}</th>
+                        <th className="py-3 px-4 text-center font-bold">{t('Sale Type')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Qty Sold')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Total Amount')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {empProductsPg.pageItems.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="py-8 text-center text-slate-400">
+                            {t('No products sold by sellers in this period.')}
+                          </td>
+                        </tr>
+                      ) : (
+                        empProductsPg.pageItems.map((row, idx) => (
+                          <tr key={`${row.sale_day}-${row.user_id}-${row.product_id}-${row.sale_type}-${idx}`}>
+                            <td className="py-3 px-4 font-semibold text-slate-700 whitespace-nowrap">
+                              {formatDate(row.sale_day)}
+                            </td>
+                            <td className="py-3 px-4 font-bold text-slate-900">
+                              {row.full_name}
+                            </td>
+                            <td className="py-3 px-4 text-slate-500">{t(row.role_name)}</td>
+                            <td className="py-3 px-4">
+                              <p className="font-bold text-slate-900">{row.product_name}</p>
+                              <p className="text-[10px] text-slate-400">{row.sku}</p>
+                            </td>
+                            <td className="py-3 px-4 text-slate-500">{t(row.category_name)}</td>
+                            <td className="py-3 px-4 text-center">
+                              <span
+                                className={`inline-flex px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                  row.sale_type === 'cash'
+                                    ? 'bg-emerald-100 text-emerald-700'
+                                    : 'bg-amber-100 text-amber-800'
+                                }`}
+                              >
+                                {row.sale_type === 'cash' ? t('Cash') : t('Credit')}
+                              </span>
+                            </td>
+                            <td className="py-3 px-4 text-right font-semibold whitespace-nowrap">
+                              {formatQtyWithUnit(row.qty_sold, row.unit)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-slate-900 whitespace-nowrap">
+                              {formatTZS(row.total_amount)}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                    {empProducts.length > 0 && (
+                      <tfoot>
+                        <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-extrabold text-slate-900">
+                          <td className="py-3 px-4" colSpan={6}>{t('GRAND TOTAL')}</td>
+                          <td className="py-3 px-4 text-right">{formatQtyNumber(empTotals.productsQty)}</td>
+                          <td className="py-3 px-4 text-right text-blue-700 whitespace-nowrap">
+                            {formatTZS(empTotals.productsAmount)}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+                <Pagination {...empProductsPg.paginationProps} />
+              </div>
+            </div>
+          )}
+
+          {/* ============================================================== */}
+          {/* TAB 3: EXPENSES REPORT (DAILY TOTALS + CUMULATIVE + DETAILS)   */}
+          {/* ============================================================== */}
+          {tab === 'expenses' && (
+            <div className="space-y-5">
+              {/* Tab-Specific KPI Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="bg-white rounded-2xl border border-amber-200 p-4">
+                  <p className="text-xs text-slate-500">
+                    {t('Total Expenses up to {date}', { date: endDate })}
+                  </p>
+                  <p className="text-lg font-extrabold text-amber-700 mt-1">
+                    {formatTZS(expTotals.grand_total)}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Expense Days')}</p>
+                  <p className="text-lg font-extrabold text-slate-900 mt-1">
+                    {expTotals.days_count}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Total Expense Entries')}</p>
+                  <p className="text-lg font-extrabold text-slate-900 mt-1">
+                    {expTotals.entries_count}
+                  </p>
+                </div>
+              </div>
+
+              {/* 3A: Daily Expense Totals + Running Cumulative Total */}
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-100 bg-amber-50/50">
+                  <h2 className="text-xs font-extrabold text-amber-900">
+                    {t('Daily Expense Totals up to Report Date')}
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    {t('Daily total spending and running cumulative total through {date}', { date: endDate })}
+                  </p>
+                </div>
+                <div className="table-region" tabIndex={0} role="region" aria-label={t('Daily Expense Totals up to Report Date')}>
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                        <th className="py-3 px-4 text-left font-bold">{t('Date')}</th>
+                        <th className="py-3 px-4 text-center font-bold">{t('Entries Count')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Daily Total')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Cumulative Total')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {expDailyPg.pageItems.length === 0 ? (
+                        <tr>
+                          <td colSpan={4} className="py-8 text-center text-slate-400">
+                            {t('No operating expenses recorded in this period.')}
+                          </td>
+                        </tr>
+                      ) : (
+                        expDailyPg.pageItems.map((row) => (
+                          <tr key={row.expense_date}>
+                            <td className="py-3 px-4 font-bold text-slate-900 whitespace-nowrap">
+                              {formatDate(row.expense_date)}
+                            </td>
+                            <td className="py-3 px-4 text-center font-semibold">
+                              {row.entries_count}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-amber-700 whitespace-nowrap">
+                              {formatTZS(row.day_total)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-extrabold text-slate-900 whitespace-nowrap">
+                              {formatTZS(row.running_total)}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                    {expDaily.length > 0 && (
+                      <tfoot>
+                        <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-extrabold text-slate-900">
+                          <td className="py-3 px-4">{t('GRAND TOTAL')}</td>
+                          <td className="py-3 px-4 text-center">{expTotals.entries_count}</td>
+                          <td className="py-3 px-4 text-right text-amber-700 whitespace-nowrap">
+                            {formatTZS(expTotals.grand_total)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-slate-900 whitespace-nowrap">
+                            {formatTZS(expTotals.grand_total)}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+                <Pagination {...expDailyPg.paginationProps} />
+              </div>
+
+              {/* 3B: All Operating Expenses Detailed by Day */}
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/70">
+                  <h2 className="text-xs font-extrabold text-slate-900">
+                    {t('Detailed Operating Expenses by Day')}
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    {t('Complete record of every operating expense including category, description, payment method, and staff member')}
+                  </p>
+                </div>
+                <div className="table-region" tabIndex={0} role="region" aria-label={t('Detailed Operating Expenses by Day')}>
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                        <th className="py-3 px-4 text-left font-bold">{t('Date')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Ref #')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Expense Title')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Category')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Description')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Payment Method')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Recorded By')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Amount')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {expEntriesPg.pageItems.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="py-8 text-center text-slate-400">
+                            {t('No operating expenses recorded in this period.')}
+                          </td>
+                        </tr>
+                      ) : (
+                        expEntriesPg.pageItems.map((exp) => (
+                          <tr key={exp.id}>
+                            <td className="py-3 px-4 font-semibold text-slate-700 whitespace-nowrap">
+                              {formatDate(exp.expense_date)}
+                            </td>
+                            <td className="py-3 px-4 font-mono text-[11px] font-bold text-slate-600 whitespace-nowrap">
+                              {exp.reference_number}
+                            </td>
+                            <td className="py-3 px-4 font-bold text-slate-900">{exp.title}</td>
+                            <td className="py-3 px-4 text-slate-600">{t(exp.category)}</td>
+                            <td className="py-3 px-4 text-slate-500 max-w-xs">
+                              {exp.description || '—'}
+                            </td>
+                            <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
+                              {t(exp.payment_method)}
+                            </td>
+                            <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
+                              {exp.recorded_by_name}
+                            </td>
+                            <td className="py-3 px-4 text-right font-extrabold text-amber-700 whitespace-nowrap">
+                              {formatTZS(exp.amount)}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                    {expEntries.length > 0 && (
+                      <tfoot>
+                        <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-extrabold text-slate-900">
+                          <td className="py-3 px-4" colSpan={7}>{t('GRAND TOTAL')}</td>
+                          <td className="py-3 px-4 text-right text-amber-700 whitespace-nowrap">
+                            {formatTZS(expTotals.grand_total)}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+                <Pagination {...expEntriesPg.paginationProps} />
+              </div>
+            </div>
+          )}
+
+          {/* ============================================================== */}
+          {/* TAB 4: INVENTORY & VALUATION (STRICTLY ADMIN ONLY)             */}
+          {/* ============================================================== */}
+          {tab === 'inventory' && canSeeInventoryValuation && (
+            <div className="space-y-5">
+              {/* Tab-Specific KPI Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Total Units in Warehouse')}</p>
+                  <p className="text-lg font-extrabold text-blue-600 mt-1">
+                    {formatQtyNumber(invTotals.total_units_in_warehouse)}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {t('{count} active product(s)', { count: invTotals.total_products || 0 })}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Total Units Sold')}</p>
+                  <p className="text-lg font-extrabold text-emerald-600 mt-1">
+                    {formatQtyNumber(invTotals.total_sold_all_time)}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {t('{qty} sold in selected period', { qty: formatQtyNumber(invTotals.total_sold_in_period) })}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Warehouse Cost Value')}</p>
+                  <p className="text-lg font-extrabold text-slate-900 mt-1">
+                    {formatTZS(invTotals.total_cost_value)}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Warehouse Retail Value')}</p>
+                  <p className="text-lg font-extrabold text-emerald-700 mt-1">
+                    {formatTZS(invTotals.total_retail_value)}
+                  </p>
+                </div>
+              </div>
+
+              {/* 4A: Warehouse Stock & Valuation per Product */}
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/70">
+                  <h2 className="text-xs font-extrabold text-slate-900">
+                    {t('Warehouse Stock & Valuation per Product')}
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    {t('Remaining stock quantity, total warehouse value per product, and sold units')}
+                  </p>
+                </div>
+                <div className="table-region" tabIndex={0} role="region" aria-label={t('Warehouse Stock & Valuation per Product')}>
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                        <th className="py-3 px-4 text-left font-bold">{t('Product')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Category')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Sold (Period)')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Total Sold')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Remaining in Stock')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Unit Cost')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Stock Cost Value')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Stock Retail Value')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {invItemsPg.pageItems.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="py-8 text-center text-slate-400">
+                            {t('No active inventory products found.')}
+                          </td>
+                        </tr>
+                      ) : (
+                        invItemsPg.pageItems.map((item) => (
+                          <tr key={item.id}>
+                            <td className="py-3 px-4">
+                              <p className="font-bold text-slate-900">{item.name}</p>
+                              <p className="text-[10px] text-slate-400">{item.sku}</p>
+                            </td>
+                            <td className="py-3 px-4 text-slate-500">{t(item.category_name)}</td>
+                            <td className="py-3 px-4 text-right font-semibold whitespace-nowrap">
+                              {formatQtyWithUnit(item.sold_in_period, item.unit)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-semibold text-blue-700 whitespace-nowrap">
+                              {formatQtyWithUnit(item.total_sold_all_time, item.unit)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-extrabold text-slate-900 whitespace-nowrap">
+                              {formatQtyWithUnit(item.remaining_stock, item.unit)}
+                            </td>
+                            <td className="py-3 px-4 text-right text-slate-600 whitespace-nowrap">
+                              {formatTZS(item.unit_cost)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-slate-900 whitespace-nowrap">
+                              {formatTZS(item.total_cost_value)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-emerald-700 whitespace-nowrap">
+                              {formatTZS(item.total_retail_value)}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                    {invItems.length > 0 && (
+                      <tfoot>
+                        <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-extrabold text-slate-900">
+                          <td className="py-3 px-4" colSpan={2}>
+                            {t('GRAND TOTAL')} ({invTotals.total_products || invItems.length} {t('Products')})
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            {formatQtyNumber(invTotals.total_sold_in_period)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-blue-700">
+                            {formatQtyNumber(invTotals.total_sold_all_time)}
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            {formatQtyNumber(invTotals.total_units_in_warehouse)}
+                          </td>
+                          <td className="py-3 px-4 text-right">—</td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            {formatTZS(invTotals.total_cost_value)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-emerald-700 whitespace-nowrap">
+                            {formatTZS(invTotals.total_retail_value)}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+                <Pagination {...invItemsPg.paginationProps} />
+              </div>
+
+              {/* 4B: Sold vs Remaining Stock by Category */}
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/70">
+                  <h2 className="text-xs font-extrabold text-slate-900">
+                    {t('Sold vs Remaining Stock by Category')}
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    {t('Quantity sold and remaining warehouse stock grouped by product category')}
+                  </p>
+                </div>
+                <div className="table-region" tabIndex={0} role="region" aria-label={t('Sold vs Remaining Stock by Category')}>
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                        <th className="py-3 px-4 text-left font-bold">{t('Category')}</th>
+                        <th className="py-3 px-4 text-center font-bold">{t('Products')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Sold (Period)')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Total Sold')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Remaining in Stock')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Stock Cost Value')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Stock Retail Value')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {invCategoriesPg.pageItems.length === 0 ? (
+                        <tr>
+                          <td colSpan={7} className="py-8 text-center text-slate-400">
+                            {t('No category inventory data available.')}
+                          </td>
+                        </tr>
+                      ) : (
+                        invCategoriesPg.pageItems.map((cat) => (
+                          <tr key={cat.category_id || cat.category_name}>
+                            <td className="py-3 px-4 font-bold text-slate-900">
+                              {t(cat.category_name)}
+                            </td>
+                            <td className="py-3 px-4 text-center font-semibold">
+                              {cat.products_count}
+                            </td>
+                            <td className="py-3 px-4 text-right font-semibold">
+                              {formatQtyNumber(cat.sold_in_period)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-semibold text-blue-700">
+                              {formatQtyNumber(cat.total_sold_all_time)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-extrabold text-slate-900">
+                              {formatQtyNumber(cat.remaining_stock)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-slate-900 whitespace-nowrap">
+                              {formatTZS(cat.total_cost_value)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-bold text-emerald-700 whitespace-nowrap">
+                              {formatTZS(cat.total_retail_value)}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                    {invCategories.length > 0 && (
+                      <tfoot>
+                        <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-extrabold text-slate-900">
+                          <td className="py-3 px-4">{t('GRAND TOTAL')}</td>
+                          <td className="py-3 px-4 text-center">{invTotals.total_products || 0}</td>
+                          <td className="py-3 px-4 text-right">
+                            {formatQtyNumber(invTotals.total_sold_in_period)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-blue-700">
+                            {formatQtyNumber(invTotals.total_sold_all_time)}
+                          </td>
+                          <td className="py-3 px-4 text-right">
+                            {formatQtyNumber(invTotals.total_units_in_warehouse)}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            {formatTZS(invTotals.total_cost_value)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-emerald-700 whitespace-nowrap">
+                            {formatTZS(invTotals.total_retail_value)}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+                <Pagination {...invCategoriesPg.paginationProps} />
+              </div>
+            </div>
+          )}
+
+          {/* ============================================================== */}
+          {/* TAB 5: PROFIT & LOSS (STRICTLY ADMIN ONLY)                     */}
+          {/* ============================================================== */}
+          {tab === 'finance' && canSeeProfitLoss && (
+            <div className="space-y-5">
+              {/* Tab-Specific KPI Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="bg-white rounded-2xl border border-emerald-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Total Profit Across All Products')}</p>
+                  <p className="text-lg font-extrabold text-emerald-600 mt-1">
+                    {formatTZS(plTotals.total_product_profit)}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl border border-red-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Total Loss Across All Products')}</p>
+                  <p className="text-lg font-extrabold text-red-600 mt-1">
+                    {formatTZS(plTotals.total_product_loss)}
+                  </p>
+                  <p className="text-[11px] text-slate-400 mt-0.5">
+                    {t('Below-cost sales & damaged/missing stock')}
+                  </p>
+                </div>
+                <div className="bg-white rounded-2xl border border-slate-200 p-4">
+                  <p className="text-xs text-slate-500">{t('Operating Expenses')}</p>
+                  <p className="text-lg font-extrabold text-amber-700 mt-1">
+                    {formatTZS(plTotals.operating_expenses)}
+                  </p>
+                </div>
+                <div
+                  className={`rounded-2xl border p-4 ${
+                    Number(plTotals.overall_net_profit_loss || 0) >= 0
+                      ? 'bg-blue-50/70 border-blue-200'
+                      : 'bg-red-50/70 border-red-200'
+                  }`}
+                >
+                  <p className="text-xs text-slate-600 font-semibold">
+                    {t('Overall Net Profit / Loss')}
+                  </p>
+                  <p
+                    className={`text-lg font-extrabold mt-1 ${
+                      Number(plTotals.overall_net_profit_loss || 0) >= 0
+                        ? 'text-blue-700'
+                        : 'text-red-700'
+                    }`}
+                  >
+                    {formatTZS(plTotals.overall_net_profit_loss)}
+                  </p>
+                </div>
+              </div>
+
+              {/* 5A: Profit & Loss by Product */}
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+                <div className="px-4 py-3 border-b border-slate-100 bg-slate-50/70">
+                  <h2 className="text-xs font-extrabold text-slate-900">
+                    {t('Profit & Loss by Product')}
+                  </h2>
+                  <p className="text-[11px] text-slate-500">
+                    {t('Profit and loss calculated per product including below-cost sales and damaged/missing stock')}
+                  </p>
+                </div>
+                <div className="table-region" tabIndex={0} role="region" aria-label={t('Profit & Loss by Product')}>
+                  <table className="w-full text-xs">
+                    <thead>
+                      <tr className="bg-slate-50 text-slate-600 border-b border-slate-200">
+                        <th className="py-3 px-4 text-left font-bold">{t('Product')}</th>
+                        <th className="py-3 px-4 text-left font-bold">{t('Category')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Qty Sold')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Sales Revenue')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Cost / COGS')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Profit')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Loss')}</th>
+                        <th className="py-3 px-4 text-right font-bold">{t('Net P&L')}</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {plProductsPg.pageItems.length === 0 ? (
+                        <tr>
+                          <td colSpan={8} className="py-8 text-center text-slate-400">
+                            {t('No product profit or loss recorded in this period.')}
+                          </td>
+                        </tr>
+                      ) : (
+                        plProductsPg.pageItems.map((row) => (
+                          <tr key={row.product_id}>
+                            <td className="py-3 px-4">
+                              <p className="font-bold text-slate-900">{row.product_name}</p>
+                              <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                                <span className="text-[10px] text-slate-400">{row.sku}</span>
+                                {Number(row.lost_units || 0) > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-red-100 text-red-700 text-[10px] font-bold">
+                                    {t('{qty} damaged/missing', { qty: formatQtyNumber(row.lost_units) })}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="py-3 px-4 text-slate-500">{t(row.category_name)}</td>
+                            <td className="py-3 px-4 text-right font-semibold whitespace-nowrap">
+                              {formatQtyWithUnit(row.qty_sold, row.unit)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-semibold text-slate-800 whitespace-nowrap">
+                              {formatTZS(row.revenue)}
+                            </td>
+                            <td className="py-3 px-4 text-right text-slate-600 whitespace-nowrap">
+                              {formatTZS(row.cogs)}
+                            </td>
+                            <td className="py-3 px-4 text-right font-extrabold text-emerald-600 whitespace-nowrap">
+                              {formatTZS(row.total_profit)}
+                            </td>
+                            <td
+                              className={`py-3 px-4 text-right font-extrabold whitespace-nowrap ${
+                                Number(row.total_loss || 0) > 0 ? 'text-red-600' : 'text-slate-400'
+                              }`}
+                            >
+                              {formatTZS(row.total_loss)}
+                            </td>
+                            <td
+                              className={`py-3 px-4 text-right font-extrabold whitespace-nowrap ${
+                                Number(row.net_profit_loss || 0) >= 0
+                                  ? 'text-emerald-700'
+                                  : 'text-red-700'
+                              }`}
+                            >
+                              {formatTZS(row.net_profit_loss)}
+                            </td>
+                          </tr>
+                        ))
+                      )}
+                    </tbody>
+                    {plProducts.length > 0 && (
+                      <tfoot>
+                        <tr className="bg-slate-100/90 border-t-2 border-slate-300 font-extrabold text-slate-900">
+                          <td className="py-3 px-4" colSpan={2}>{t('GRAND TOTAL')}</td>
+                          <td className="py-3 px-4 text-right">{formatQtyNumber(plQtySum)}</td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            {formatTZS(plRevenueSum)}
+                          </td>
+                          <td className="py-3 px-4 text-right whitespace-nowrap">
+                            {formatTZS(plCogsSum)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-emerald-700 whitespace-nowrap">
+                            {formatTZS(plTotals.total_product_profit)}
+                          </td>
+                          <td className="py-3 px-4 text-right text-red-600 whitespace-nowrap">
+                            {formatTZS(plTotals.total_product_loss)}
+                          </td>
+                          <td
+                            className={`py-3 px-4 text-right whitespace-nowrap ${
+                              Number(plTotals.total_product_profit || 0) -
+                                Number(plTotals.total_product_loss || 0) >=
+                              0
+                                ? 'text-emerald-700'
+                                : 'text-red-700'
+                            }`}
+                          >
+                            {formatTZS(
+                              Number(plTotals.total_product_profit || 0) -
+                                Number(plTotals.total_product_loss || 0)
+                            )}
+                          </td>
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+                <Pagination {...plProductsPg.paginationProps} />
+              </div>
+
+              {/* 5B: Compact Overall Business P&L Summary */}
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-sm space-y-2.5 text-xs sm:text-sm">
+                <h2 className="text-sm font-extrabold text-slate-900 border-b border-slate-100 pb-2.5">
+                  {t('Overall Business Profit & Loss Summary')}
+                </h2>
+                <div className="flex justify-between py-1.5 border-b border-slate-100 text-emerald-700">
+                  <span className="font-semibold">{t('Total Profit Across All Products')}</span>
+                  <span className="font-extrabold">+{formatTZS(plTotals.total_product_profit)}</span>
+                </div>
+                <div className="flex justify-between py-1.5 border-b border-slate-100 text-red-600">
+                  <span>{t('Less: Sales Margin Loss (Sold Below Cost)')}</span>
+                  <span className="font-bold">-{formatTZS(plTotals.total_sales_loss)}</span>
+                </div>
+                <div className="flex justify-between py-1.5 border-b border-slate-100 text-red-600">
+                  <span>{t('Less: Stock Loss (Damaged / Missing / Lost Stock)')}</span>
+                  <span className="font-bold">-{formatTZS(plTotals.total_stock_loss)}</span>
+                </div>
+                <div className="flex justify-between py-1.5 border-b border-slate-100 text-amber-800">
+                  <span>{t('Less: Operating Expenses (Total in Period)')}</span>
+                  <span className="font-bold">-{formatTZS(plTotals.operating_expenses)}</span>
+                </div>
+                <div
+                  className={`flex justify-between py-3 px-4 rounded-xl text-sm sm:text-base font-extrabold text-white ${
+                    Number(plTotals.overall_net_profit_loss || 0) >= 0
+                      ? 'bg-blue-600'
+                      : 'bg-red-600'
+                  }`}
+                >
+                  <span>{t('Overall Net Profit / Loss')}</span>
+                  <span>{formatTZS(plTotals.overall_net_profit_loss)}</span>
+                </div>
+              </div>
             </div>
           )}
         </>

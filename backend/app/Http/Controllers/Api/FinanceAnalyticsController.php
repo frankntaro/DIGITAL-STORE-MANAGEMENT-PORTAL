@@ -499,7 +499,10 @@ class FinanceAnalyticsController extends BaseApiController
         $isAdmin = in_array('owner', $user['role_slugs'] ?? [], true);
 
         if ($reportType === 'financial') {
-            // SRS 2.2, 2.3 & AT-19: Attempt unauthorized financial access -> Access is denied
+            // SRS 2.2, 2.3 & AT-19: Profit & Loss is strictly reserved for the Shop Admin
+            if (!$isAdmin) {
+                self::error('Access denied: Profit & Loss reports are reserved for the Shop Admin.', 403);
+            }
             self::requirePermission($user, 'reports.financial');
         } elseif ($reportType === 'inventory') {
             if (!$isAdmin) {
@@ -512,7 +515,8 @@ class FinanceAnalyticsController extends BaseApiController
         $startDate = trim((string) ($_GET['start_date'] ?? date('Y-m-01')));
         $endDate = trim((string) ($_GET['end_date'] ?? date('Y-m-d')));
 
-        $canSeeFinancials = AuthService::hasPermission($user, 'reports.financial');
+        $canSeeFinancials = $isAdmin && AuthService::hasPermission($user, 'reports.financial');
+        $canSeeExpenses = $isAdmin || AuthService::hasPermission($user, 'expenses.view') || AuthService::hasPermission($user, 'reports.operational');
         $summary = FinancialService::getSummaryMetrics($pdo, $startDate, $endDate);
 
         if (!$canSeeFinancials) {
@@ -520,7 +524,9 @@ class FinanceAnalyticsController extends BaseApiController
             $summary['cogs'] = null;
             $summary['gross_profit'] = null;
             $summary['net_profit'] = null;
-            $summary['operating_expenses'] = null;
+            if (!$canSeeExpenses) {
+                $summary['operating_expenses'] = null;
+            }
         }
         if (!$isAdmin) {
             // Inventory & valuation figures on Reports are strictly Admin-only
@@ -530,80 +536,502 @@ class FinanceAnalyticsController extends BaseApiController
             }
         }
 
-        // Sales by Category
-        $byCategoryStmt = $pdo->prepare("
-            SELECT c.`name` AS category_name,
-                   COALESCE(SUM(si.`quantity`), 0) AS units_sold,
-                   COALESCE(SUM(si.`line_total`), 0) AS revenue,
-                   COALESCE(SUM(si.`line_profit`), 0) AS profit
-            FROM `categories` c
-            LEFT JOIN `products` p ON p.`category_id` = c.`id`
-            LEFT JOIN `sale_items` si ON si.`product_id` = p.`id`
-            LEFT JOIN `sales` s ON s.`id` = si.`sale_id`
-                AND s.`status` = 'completed'
-                AND DATE(s.`sale_date`) BETWEEN ? AND ?
-            GROUP BY c.`id`
-            ORDER BY revenue DESC
-        ");
-        $byCategoryStmt->execute([$startDate, $endDate]);
-
-        // Sales by Product
-        $byProductStmt = $pdo->prepare("
-            SELECT p.`id`, p.`sku`, p.`name`, c.`name` AS category_name,
-                   COALESCE(i.`available_quantity`, 0) AS current_stock,
-                   COALESCE(SUM(si.`quantity`), 0) AS units_sold,
-                   COALESCE(SUM(si.`line_total`), 0) AS revenue,
-                   COALESCE(SUM(si.`line_cogs`), 0) AS cogs,
-                   COALESCE(SUM(si.`line_profit`), 0) AS profit
-            FROM `products` p
-            INNER JOIN `categories` c ON c.`id` = p.`category_id`
-            LEFT JOIN `inventories` i ON i.`product_id` = p.`id`
-            LEFT JOIN `sale_items` si ON si.`product_id` = p.`id`
-            LEFT JOIN `sales` s ON s.`id` = si.`sale_id`
-                AND s.`status` = 'completed'
-                AND DATE(s.`sale_date`) BETWEEN ? AND ?
-            WHERE p.`status` = 'active'
-            GROUP BY p.`id`
-            ORDER BY revenue DESC
-        ");
-        $byProductStmt->execute([$startDate, $endDate]);
-
-        // Sales by Employee
-        $byEmployeeStmt = $pdo->prepare("
-            SELECT u.`id`, u.`employee_code`, u.`full_name`,
+        // ====================================================================
+        // 1. SALES & PRODUCTS REPORT (ONLY SOLD/CREDIT ITEMS — NO UNSOLD ITEMS)
+        // ====================================================================
+        $dailySalesStmt = $pdo->prepare("
+            SELECT DATE(s.`sale_date`) AS sale_day,
                    COUNT(s.`id`) AS transactions_count,
-                   COALESCE(SUM(s.`total_amount`), 0) AS revenue,
-                   COALESCE(SUM(s.`cash_received` - s.`change_amount`), 0) AS cash_collected
-            FROM `users` u
-            LEFT JOIN `sales` s ON s.`user_id` = u.`id`
-                AND s.`status` = 'completed'
-                AND DATE(s.`sale_date`) BETWEEN ? AND ?
-            GROUP BY u.`id`
-            ORDER BY revenue DESC
+                   COALESCE(SUM(CASE WHEN s.`payment_scenario` = 'full_cash' AND s.`outstanding_balance` <= 0.01 THEN s.`total_amount` ELSE 0 END), 0) AS cash_sales_total,
+                   COALESCE(SUM(CASE WHEN s.`payment_scenario` != 'full_cash' OR s.`outstanding_balance` > 0.01 THEN s.`total_amount` ELSE 0 END), 0) AS credit_sales_total,
+                   COALESCE(SUM(CASE WHEN s.`payment_scenario` != 'full_cash' OR s.`outstanding_balance` > 0.01 THEN (s.`total_amount` - s.`outstanding_balance`) ELSE 0 END), 0) AS credit_paid_total,
+                   COALESCE(SUM(CASE WHEN s.`payment_scenario` != 'full_cash' OR s.`outstanding_balance` > 0.01 THEN s.`outstanding_balance` ELSE 0 END), 0) AS credit_remaining_total,
+                   COALESCE(SUM(s.`total_amount`), 0) AS day_total
+            FROM `sales` s
+            WHERE s.`status` = 'completed'
+              AND DATE(s.`sale_date`) BETWEEN ? AND ?
+            GROUP BY DATE(s.`sale_date`)
+            ORDER BY sale_day DESC
         ");
-        $byEmployeeStmt->execute([$startDate, $endDate]);
+        $dailySalesStmt->execute([$startDate, $endDate]);
+        $dailySales = $dailySalesStmt->fetchAll();
 
-        // Expenses breakdown by category
-        $expensesByCatStmt = $pdo->prepare("
-            SELECT `category`, COUNT(*) AS entries_count, COALESCE(SUM(`amount`), 0) AS total_amount
-            FROM `expenses`
-            WHERE `status` = 'active' AND `expense_date` BETWEEN ? AND ?
-            GROUP BY `category`
-            ORDER BY total_amount DESC
+        $cashProductsStmt = $pdo->prepare("
+            SELECT DATE(s.`sale_date`) AS sale_day,
+                   si.`product_id`,
+                   si.`product_name_snapshot` AS product_name,
+                   si.`sku_snapshot` AS sku,
+                   COALESCE(si.`unit_snapshot`, p.`unit`, 'piece') AS unit,
+                   COALESCE(c.`name`, 'Other Electronics') AS category_name,
+                   SUM(si.`quantity`) AS qty_sold,
+                   SUM(si.`line_total`) AS cash_total
+            FROM `sale_items` si
+            INNER JOIN `sales` s ON s.`id` = si.`sale_id`
+            LEFT JOIN `products` p ON p.`id` = si.`product_id`
+            LEFT JOIN `categories` c ON c.`id` = p.`category_id`
+            WHERE s.`status` = 'completed'
+              AND s.`payment_scenario` = 'full_cash'
+              AND s.`outstanding_balance` <= 0.01
+              AND DATE(s.`sale_date`) BETWEEN ? AND ?
+            GROUP BY DATE(s.`sale_date`), si.`product_id`, si.`product_name_snapshot`, si.`sku_snapshot`,
+                     COALESCE(si.`unit_snapshot`, p.`unit`, 'piece'), COALESCE(c.`name`, 'Other Electronics')
+            HAVING SUM(si.`quantity`) > 0
+            ORDER BY sale_day DESC, cash_total DESC
         ");
-        $expensesByCatStmt->execute([$startDate, $endDate]);
+        $cashProductsStmt->execute([$startDate, $endDate]);
+        $cashProductsDaily = $cashProductsStmt->fetchAll();
 
-        $productRows = $byProductStmt->fetchAll();
-        if (!$isAdmin || !$canSeeFinancials) {
-            foreach ($productRows as &$pRow) {
-                if (!$isAdmin) {
-                    unset($pRow['current_stock']);
-                }
-                if (!$canSeeFinancials) {
-                    unset($pRow['cogs'], $pRow['profit']);
-                }
+        $creditProductsStmt = $pdo->prepare("
+            SELECT DATE(s.`sale_date`) AS sale_day,
+                   s.`id` AS sale_id,
+                   s.`receipt_number`,
+                   s.`due_date`,
+                   COALESCE(cu.`full_name`, 'Walk-in Customer') AS customer_name,
+                   cu.`phone` AS customer_phone,
+                   si.`id` AS sale_item_id,
+                   si.`product_id`,
+                   si.`product_name_snapshot` AS product_name,
+                   si.`sku_snapshot` AS sku,
+                   COALESCE(si.`unit_snapshot`, p.`unit`, 'piece') AS unit,
+                   COALESCE(c.`name`, 'Other Electronics') AS category_name,
+                   si.`quantity` AS qty_sold,
+                   si.`line_total`,
+                   s.`total_amount` AS sale_total,
+                   (s.`total_amount` - s.`outstanding_balance`) AS sale_paid,
+                   s.`outstanding_balance` AS sale_remaining
+            FROM `sale_items` si
+            INNER JOIN `sales` s ON s.`id` = si.`sale_id`
+            LEFT JOIN `customers` cu ON cu.`id` = s.`customer_id`
+            LEFT JOIN `products` p ON p.`id` = si.`product_id`
+            LEFT JOIN `categories` c ON c.`id` = p.`category_id`
+            WHERE s.`status` = 'completed'
+              AND (s.`payment_scenario` != 'full_cash' OR s.`outstanding_balance` > 0.01)
+              AND DATE(s.`sale_date`) BETWEEN ? AND ?
+            ORDER BY sale_day DESC, s.`id` DESC, si.`id` ASC
+        ");
+        $creditProductsStmt->execute([$startDate, $endDate]);
+        $rawCreditLines = $creditProductsStmt->fetchAll();
+
+        // Allocate paid & remaining cleanly per credit line so sums match exact sale paid & remaining
+        $creditBySale = [];
+        foreach ($rawCreditLines as $row) {
+            $creditBySale[(int) $row['sale_id']][] = $row;
+        }
+        $creditProductsDaily = [];
+        foreach ($creditBySale as $sid => $lines) {
+            $sumLineTotals = 0.0;
+            foreach ($lines as $l) {
+                $sumLineTotals += (float) $l['line_total'];
             }
-            unset($pRow);
+            $salePaid = round(max(0.0, (float) $lines[0]['sale_paid']), 2);
+            $saleRemaining = round(max(0.0, (float) $lines[0]['sale_remaining']), 2);
+            $allocPaidSoFar = 0.0;
+            $allocRemSoFar = 0.0;
+            $count = count($lines);
+            foreach ($lines as $idx => $l) {
+                $lineTotal = round((float) $l['line_total'], 2);
+                $ratio = $sumLineTotals > 0 ? ($lineTotal / $sumLineTotals) : (1.0 / max(1, $count));
+                if ($idx === $count - 1) {
+                    $paidPortion = round(max(0.0, $salePaid - $allocPaidSoFar), 2);
+                    $remPortion = round(max(0.0, $saleRemaining - $allocRemSoFar), 2);
+                } else {
+                    $paidPortion = round($salePaid * $ratio, 2);
+                    $remPortion = round($saleRemaining * $ratio, 2);
+                    $allocPaidSoFar += $paidPortion;
+                    $allocRemSoFar += $remPortion;
+                }
+                $creditProductsDaily[] = [
+                    'sale_day'         => $l['sale_day'],
+                    'sale_id'          => (int) $l['sale_id'],
+                    'receipt_number'   => $l['receipt_number'],
+                    'due_date'         => $l['due_date'],
+                    'customer_name'    => $l['customer_name'],
+                    'customer_phone'   => $l['customer_phone'],
+                    'product_id'       => (int) $l['product_id'],
+                    'product_name'     => $l['product_name'],
+                    'sku'              => $l['sku'],
+                    'unit'             => $l['unit'],
+                    'category_name'    => $l['category_name'],
+                    'qty_sold'         => round((float) $l['qty_sold'], 2),
+                    'line_total'       => $lineTotal,
+                    'amount_paid'      => $paidPortion,
+                    'amount_remaining' => $remPortion,
+                ];
+            }
+        }
+
+        // ====================================================================
+        // 2. SALES BY EMPLOYEE & ADMIN (DAILY CASH/CREDIT + PRODUCTS BY DAY)
+        // ====================================================================
+        $empDailyStmt = $pdo->prepare("
+            SELECT DATE(s.`sale_date`) AS sale_day,
+                   u.`id` AS user_id,
+                   u.`employee_code`,
+                   u.`full_name`,
+                   COALESCE((
+                       SELECT GROUP_CONCAT(r.`name` SEPARATOR ', ')
+                       FROM `user_roles` ur
+                       INNER JOIN `roles` r ON r.`id` = ur.`role_id`
+                       WHERE ur.`user_id` = u.`id`
+                   ), 'Employee') AS role_name,
+                   COUNT(s.`id`) AS transactions_count,
+                   COALESCE(SUM(CASE WHEN s.`payment_scenario` = 'full_cash' AND s.`outstanding_balance` <= 0.01 THEN s.`total_amount` ELSE 0 END), 0) AS cash_sales,
+                   COALESCE(SUM(CASE WHEN s.`payment_scenario` != 'full_cash' OR s.`outstanding_balance` > 0.01 THEN s.`total_amount` ELSE 0 END), 0) AS credit_sales,
+                   COALESCE(SUM(CASE WHEN s.`payment_scenario` != 'full_cash' OR s.`outstanding_balance` > 0.01 THEN (s.`total_amount` - s.`outstanding_balance`) ELSE 0 END), 0) AS credit_paid,
+                   COALESCE(SUM(CASE WHEN s.`payment_scenario` != 'full_cash' OR s.`outstanding_balance` > 0.01 THEN s.`outstanding_balance` ELSE 0 END), 0) AS credit_remaining,
+                   COALESCE(SUM(s.`total_amount`), 0) AS total_sales
+            FROM `sales` s
+            INNER JOIN `users` u ON u.`id` = s.`user_id`
+            WHERE s.`status` = 'completed'
+              AND DATE(s.`sale_date`) BETWEEN ? AND ?
+            GROUP BY DATE(s.`sale_date`), u.`id`, u.`employee_code`, u.`full_name`
+            ORDER BY sale_day DESC, total_sales DESC
+        ");
+        $empDailyStmt->execute([$startDate, $endDate]);
+        $employeeDailySales = $empDailyStmt->fetchAll();
+
+        $empProductsStmt = $pdo->prepare("
+            SELECT DATE(s.`sale_date`) AS sale_day,
+                   u.`id` AS user_id,
+                   u.`employee_code`,
+                   u.`full_name`,
+                   COALESCE((
+                       SELECT GROUP_CONCAT(r.`name` SEPARATOR ', ')
+                       FROM `user_roles` ur
+                       INNER JOIN `roles` r ON r.`id` = ur.`role_id`
+                       WHERE ur.`user_id` = u.`id`
+                   ), 'Employee') AS role_name,
+                   si.`product_id`,
+                   si.`product_name_snapshot` AS product_name,
+                   si.`sku_snapshot` AS sku,
+                   COALESCE(si.`unit_snapshot`, p.`unit`, 'piece') AS unit,
+                   COALESCE(c.`name`, 'Other Electronics') AS category_name,
+                   CASE WHEN s.`payment_scenario` = 'full_cash' AND s.`outstanding_balance` <= 0.01 THEN 'cash' ELSE 'credit' END AS sale_type,
+                   SUM(si.`quantity`) AS qty_sold,
+                   SUM(si.`line_total`) AS total_amount
+            FROM `sale_items` si
+            INNER JOIN `sales` s ON s.`id` = si.`sale_id`
+            INNER JOIN `users` u ON u.`id` = s.`user_id`
+            LEFT JOIN `products` p ON p.`id` = si.`product_id`
+            LEFT JOIN `categories` c ON c.`id` = p.`category_id`
+            WHERE s.`status` = 'completed'
+              AND DATE(s.`sale_date`) BETWEEN ? AND ?
+            GROUP BY DATE(s.`sale_date`), u.`id`, u.`employee_code`, u.`full_name`,
+                     si.`product_id`, si.`product_name_snapshot`, si.`sku_snapshot`,
+                     COALESCE(si.`unit_snapshot`, p.`unit`, 'piece'), COALESCE(c.`name`, 'Other Electronics'),
+                     CASE WHEN s.`payment_scenario` = 'full_cash' AND s.`outstanding_balance` <= 0.01 THEN 'cash' ELSE 'credit' END
+            HAVING SUM(si.`quantity`) > 0
+            ORDER BY sale_day DESC, u.`full_name` ASC, total_amount DESC
+        ");
+        $empProductsStmt->execute([$startDate, $endDate]);
+        $employeeProductsDaily = $empProductsStmt->fetchAll();
+
+        // ====================================================================
+        // 3. INVENTORY & VALUATION REPORT (STRICTLY ADMIN ONLY)
+        // ====================================================================
+        $inventoryReport = null;
+        if ($isAdmin) {
+            $invStmt = $pdo->prepare("
+                SELECT p.`id`,
+                       p.`sku`,
+                       p.`name`,
+                       p.`unit`,
+                       c.`id` AS category_id,
+                       c.`name` AS category_name,
+                       COALESCE(i.`available_quantity`, 0) AS remaining_stock,
+                       COALESCE(i.`unit_cost`, p.`purchase_price`) AS unit_cost,
+                       p.`selling_price`,
+                       ROUND(COALESCE(i.`available_quantity`, 0) * COALESCE(i.`unit_cost`, p.`purchase_price`), 2) AS total_cost_value,
+                       ROUND(COALESCE(i.`available_quantity`, 0) * p.`selling_price`, 2) AS total_retail_value,
+                       COALESCE((
+                           SELECT SUM(si.`quantity`)
+                           FROM `sale_items` si
+                           INNER JOIN `sales` s ON s.`id` = si.`sale_id`
+                           WHERE si.`product_id` = p.`id`
+                             AND s.`status` = 'completed'
+                             AND DATE(s.`sale_date`) BETWEEN ? AND ?
+                       ), 0) AS sold_in_period,
+                       COALESCE((
+                           SELECT SUM(si.`quantity`)
+                           FROM `sale_items` si
+                           INNER JOIN `sales` s ON s.`id` = si.`sale_id`
+                           WHERE si.`product_id` = p.`id`
+                             AND s.`status` = 'completed'
+                       ), 0) AS total_sold_all_time
+                FROM `products` p
+                INNER JOIN `categories` c ON c.`id` = p.`category_id`
+                LEFT JOIN `inventories` i ON i.`product_id` = p.`id`
+                WHERE p.`status` = 'active'
+                ORDER BY c.`name` ASC, p.`name` ASC
+            ");
+            $invStmt->execute([$startDate, $endDate]);
+            $invItems = $invStmt->fetchAll();
+
+            $catMap = [];
+            $totUnitsInWarehouse = 0.0;
+            $totSoldPeriod = 0.0;
+            $totSoldAllTime = 0.0;
+            $totCostValue = 0.0;
+            $totRetailValue = 0.0;
+
+            foreach ($invItems as $row) {
+                $rem = round((float) $row['remaining_stock'], 2);
+                $soldP = round((float) $row['sold_in_period'], 2);
+                $soldAll = round((float) $row['total_sold_all_time'], 2);
+                $costV = round((float) $row['total_cost_value'], 2);
+                $retailV = round((float) $row['total_retail_value'], 2);
+
+                $totUnitsInWarehouse += $rem;
+                $totSoldPeriod += $soldP;
+                $totSoldAllTime += $soldAll;
+                $totCostValue += $costV;
+                $totRetailValue += $retailV;
+
+                $cid = (int) $row['category_id'];
+                if (!isset($catMap[$cid])) {
+                    $catMap[$cid] = [
+                        'category_id'        => $cid,
+                        'category_name'      => $row['category_name'],
+                        'products_count'     => 0,
+                        'sold_in_period'     => 0.0,
+                        'total_sold_all_time'=> 0.0,
+                        'remaining_stock'    => 0.0,
+                        'total_cost_value'   => 0.0,
+                        'total_retail_value' => 0.0,
+                    ];
+                }
+                $catMap[$cid]['products_count'] += 1;
+                $catMap[$cid]['sold_in_period'] = round($catMap[$cid]['sold_in_period'] + $soldP, 2);
+                $catMap[$cid]['total_sold_all_time'] = round($catMap[$cid]['total_sold_all_time'] + $soldAll, 2);
+                $catMap[$cid]['remaining_stock'] = round($catMap[$cid]['remaining_stock'] + $rem, 2);
+                $catMap[$cid]['total_cost_value'] = round($catMap[$cid]['total_cost_value'] + $costV, 2);
+                $catMap[$cid]['total_retail_value'] = round($catMap[$cid]['total_retail_value'] + $retailV, 2);
+            }
+
+            $inventoryReport = [
+                'items'       => $invItems,
+                'by_category' => array_values($catMap),
+                'totals'      => [
+                    'total_products'          => count($invItems),
+                    'total_units_in_warehouse'=> round($totUnitsInWarehouse, 2),
+                    'total_sold_in_period'    => round($totSoldPeriod, 2),
+                    'total_sold_all_time'     => round($totSoldAllTime, 2),
+                    'total_cost_value'        => round($totCostValue, 2),
+                    'total_retail_value'      => round($totRetailValue, 2),
+                ],
+            ];
+        }
+
+        // ====================================================================
+        // 4. PROFIT & LOSS BY PRODUCT REPORT (STRICTLY ADMIN ONLY)
+        // ====================================================================
+        $profitLossReport = null;
+        if ($canSeeFinancials) {
+            $plSalesStmt = $pdo->prepare("
+                SELECT si.`product_id`,
+                       COALESCE(p.`sku`, MAX(si.`sku_snapshot`)) AS sku,
+                       COALESCE(p.`name`, MAX(si.`product_name_snapshot`)) AS product_name,
+                       COALESCE(c.`name`, 'Other Electronics') AS category_name,
+                       COALESCE(p.`unit`, MAX(si.`unit_snapshot`), 'piece') AS unit,
+                       SUM(si.`quantity`) AS qty_sold,
+                       SUM(si.`line_total`) AS revenue,
+                       SUM(si.`line_cogs`) AS cogs,
+                       SUM(si.`line_profit`) AS sales_margin
+                FROM `sale_items` si
+                INNER JOIN `sales` s ON s.`id` = si.`sale_id`
+                LEFT JOIN `products` p ON p.`id` = si.`product_id`
+                LEFT JOIN `categories` c ON c.`id` = p.`category_id`
+                WHERE s.`status` = 'completed'
+                  AND DATE(s.`sale_date`) BETWEEN ? AND ?
+                GROUP BY si.`product_id`, p.`sku`, p.`name`, c.`name`, p.`unit`
+            ");
+            $plSalesStmt->execute([$startDate, $endDate]);
+
+            $plStockLossStmt = $pdo->prepare("
+                SELECT sm.`product_id`,
+                       p.`sku`,
+                       p.`name` AS product_name,
+                       COALESCE(c.`name`, 'Other Electronics') AS category_name,
+                       COALESCE(p.`unit`, 'piece') AS unit,
+                       SUM(ABS(sm.`change_quantity`)) AS lost_units,
+                       SUM(ABS(sm.`change_quantity`) * COALESCE(sm.`unit_cost`, p.`purchase_price`, 0)) AS stock_loss_value
+                FROM `stock_movements` sm
+                INNER JOIN `products` p ON p.`id` = sm.`product_id`
+                LEFT JOIN `categories` c ON c.`id` = p.`category_id`
+                WHERE sm.`movement_type` IN ('damaged', 'missing', 'lost')
+                  AND DATE(sm.`created_at`) BETWEEN ? AND ?
+                GROUP BY sm.`product_id`, p.`sku`, p.`name`, c.`name`, p.`unit`
+            ");
+            $plStockLossStmt->execute([$startDate, $endDate]);
+
+            $plMap = [];
+            foreach ($plSalesStmt->fetchAll() as $sr) {
+                $pid = (int) $sr['product_id'];
+                $margin = round((float) $sr['sales_margin'], 2);
+                $plMap[$pid] = [
+                    'product_id'       => $pid,
+                    'sku'              => $sr['sku'],
+                    'product_name'     => $sr['product_name'],
+                    'category_name'    => $sr['category_name'],
+                    'unit'             => $sr['unit'],
+                    'qty_sold'         => round((float) $sr['qty_sold'], 2),
+                    'revenue'          => round((float) $sr['revenue'], 2),
+                    'cogs'             => round((float) $sr['cogs'], 2),
+                    'sales_profit'     => $margin > 0 ? $margin : 0.0,
+                    'sales_loss'       => $margin < 0 ? abs($margin) : 0.0,
+                    'lost_units'       => 0.0,
+                    'stock_loss_value' => 0.0,
+                ];
+            }
+            foreach ($plStockLossStmt->fetchAll() as $lr) {
+                $pid = (int) $lr['product_id'];
+                if (!isset($plMap[$pid])) {
+                    $plMap[$pid] = [
+                        'product_id'       => $pid,
+                        'sku'              => $lr['sku'],
+                        'product_name'     => $lr['product_name'],
+                        'category_name'    => $lr['category_name'],
+                        'unit'             => $lr['unit'],
+                        'qty_sold'         => 0.0,
+                        'revenue'          => 0.0,
+                        'cogs'             => 0.0,
+                        'sales_profit'     => 0.0,
+                        'sales_loss'       => 0.0,
+                        'lost_units'       => 0.0,
+                        'stock_loss_value' => 0.0,
+                    ];
+                }
+                $plMap[$pid]['lost_units'] = round((float) $lr['lost_units'], 2);
+                $plMap[$pid]['stock_loss_value'] = round((float) $lr['stock_loss_value'], 2);
+            }
+
+            $plRows = [];
+            $totProdProfit = 0.0;
+            $totProdLoss = 0.0;
+            $totStockLoss = 0.0;
+            $totSalesLoss = 0.0;
+            foreach ($plMap as $item) {
+                $totalProfit = round($item['sales_profit'], 2);
+                $totalLoss = round($item['sales_loss'] + $item['stock_loss_value'], 2);
+                $netPl = round($totalProfit - $totalLoss, 2);
+                $item['total_profit'] = $totalProfit;
+                $item['total_loss'] = $totalLoss;
+                $item['net_profit_loss'] = $netPl;
+
+                $totProdProfit += $totalProfit;
+                $totProdLoss += $totalLoss;
+                $totStockLoss += $item['stock_loss_value'];
+                $totSalesLoss += $item['sales_loss'];
+                $plRows[] = $item;
+            }
+            usort($plRows, fn ($a, $b) => $b['net_profit_loss'] <=> $a['net_profit_loss']);
+
+            $opExp = round((float) ($summary['operating_expenses'] ?? 0), 2);
+            $profitLossReport = [
+                'by_product' => $plRows,
+                'totals'     => [
+                    'total_product_profit'     => round($totProdProfit, 2),
+                    'total_product_loss'       => round($totProdLoss, 2),
+                    'total_sales_loss'         => round($totSalesLoss, 2),
+                    'total_stock_loss'         => round($totStockLoss, 2),
+                    'operating_expenses'       => $opExp,
+                    'overall_net_profit_loss'  => round($totProdProfit - $totProdLoss - $opExp, 2),
+                ],
+            ];
+        }
+
+        // ====================================================================
+        // 5. EXPENSES REPORT (ALL EXPENSES BY DAY + DAILY & CUMULATIVE TOTALS)
+        // ====================================================================
+        $expensesReport = [
+            'daily_totals' => [],
+            'entries'      => [],
+            'totals'       => [
+                'entries_count' => 0,
+                'days_count'    => 0,
+                'grand_total'   => 0.0,
+            ],
+        ];
+        if ($canSeeExpenses) {
+            $expEntriesStmt = $pdo->prepare("
+                SELECT e.`id`,
+                       e.`reference_number`,
+                       e.`expense_date`,
+                       e.`title`,
+                       e.`category`,
+                       e.`description`,
+                       e.`payment_method`,
+                       e.`amount`,
+                       COALESCE(u.`full_name`, 'Staff') AS recorded_by_name
+                FROM `expenses` e
+                LEFT JOIN `users` u ON u.`id` = e.`recorded_by`
+                WHERE e.`status` = 'active'
+                  AND e.`expense_date` BETWEEN ? AND ?
+                ORDER BY e.`expense_date` DESC, e.`id` DESC
+            ");
+            $expEntriesStmt->execute([$startDate, $endDate]);
+            $expEntries = $expEntriesStmt->fetchAll();
+
+            $expDailyStmt = $pdo->prepare("
+                SELECT e.`expense_date`,
+                       COUNT(e.`id`) AS entries_count,
+                       COALESCE(SUM(e.`amount`), 0) AS day_total
+                FROM `expenses` e
+                WHERE e.`status` = 'active'
+                  AND e.`expense_date` BETWEEN ? AND ?
+                GROUP BY e.`expense_date`
+                ORDER BY e.`expense_date` ASC
+            ");
+            $expDailyStmt->execute([$startDate, $endDate]);
+            $rawExpDaily = $expDailyStmt->fetchAll();
+
+            $running = 0.0;
+            $expDaily = [];
+            foreach ($rawExpDaily as $ed) {
+                $dayAmt = round((float) $ed['day_total'], 2);
+                $running = round($running + $dayAmt, 2);
+                $expDaily[] = [
+                    'expense_date'  => $ed['expense_date'],
+                    'entries_count' => (int) $ed['entries_count'],
+                    'day_total'     => $dayAmt,
+                    'running_total' => $running,
+                ];
+            }
+
+            $expensesReport = [
+                'daily_totals' => array_reverse($expDaily),
+                'entries'      => $expEntries,
+                'totals'       => [
+                    'entries_count' => count($expEntries),
+                    'days_count'    => count($expDaily),
+                    'grand_total'   => $running,
+                ],
+            ];
+        }
+
+        // Legacy compatibility arrays (trimmed to sold products only for clean consumers)
+        $soldProductsSummary = [];
+        foreach ($cashProductsDaily as $cp) {
+            $pid = (int) $cp['product_id'];
+            if (!isset($soldProductsSummary[$pid])) {
+                $soldProductsSummary[$pid] = [
+                    'id' => $pid, 'sku' => $cp['sku'], 'name' => $cp['product_name'],
+                    'category_name' => $cp['category_name'], 'units_sold' => 0.0, 'revenue' => 0.0,
+                ];
+            }
+            $soldProductsSummary[$pid]['units_sold'] += (float) $cp['qty_sold'];
+            $soldProductsSummary[$pid]['revenue'] += (float) $cp['cash_total'];
+        }
+        foreach ($creditProductsDaily as $cr) {
+            $pid = (int) $cr['product_id'];
+            if (!isset($soldProductsSummary[$pid])) {
+                $soldProductsSummary[$pid] = [
+                    'id' => $pid, 'sku' => $cr['sku'], 'name' => $cr['product_name'],
+                    'category_name' => $cr['category_name'], 'units_sold' => 0.0, 'revenue' => 0.0,
+                ];
+            }
+            $soldProductsSummary[$pid]['units_sold'] += (float) $cr['qty_sold'];
+            $soldProductsSummary[$pid]['revenue'] += (float) $cr['line_total'];
         }
 
         self::json([
@@ -611,11 +1039,21 @@ class FinanceAnalyticsController extends BaseApiController
             'period'                        => ['start_date' => $startDate, 'end_date' => $endDate],
             'financials_permitted'          => $canSeeFinancials,
             'inventory_valuation_permitted' => $isAdmin,
+            'expenses_permitted'            => $canSeeExpenses,
             'summary'                       => $summary,
-            'sales_by_category'             => $isAdmin ? $byCategoryStmt->fetchAll() : [],
-            'sales_by_product'              => $productRows,
-            'sales_by_employee'             => $byEmployeeStmt->fetchAll(),
-            'expenses_by_category'          => $canSeeFinancials ? $expensesByCatStmt->fetchAll() : [],
+            'sales_report'                  => [
+                'daily_sales'          => $dailySales,
+                'cash_products_daily'  => $cashProductsDaily,
+                'credit_products_daily'=> $creditProductsDaily,
+            ],
+            'employee_report'               => [
+                'daily_sales'    => $employeeDailySales,
+                'products_daily' => $employeeProductsDaily,
+            ],
+            'inventory_report'              => $inventoryReport,
+            'profit_loss_report'            => $profitLossReport,
+            'expenses_report'               => $expensesReport,
+            'sales_by_product'              => array_values($soldProductsSummary),
         ]);
     }
 }

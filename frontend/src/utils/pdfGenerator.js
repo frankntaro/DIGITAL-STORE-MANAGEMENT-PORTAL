@@ -673,3 +673,762 @@ export function printMissingProductsPdfReport({
     `
   );
 }
+
+// ============================================================================
+// BUSINESS & OPERATIONAL REPORTS MULTI-SECTION BINARY PDF GENERATOR
+// Supports both Full Report (all permitted sections once, zero duplication)
+// and Single-Tab Report PDF generation for Sharing, Downloading & Previewing.
+// ============================================================================
+
+function createReportPdfBuilder({
+  shopName,
+  shopAddress,
+  contactPhone,
+  tinNumber,
+  docTitle,
+  periodLabel,
+  generatedStr,
+  footerTitle,
+  t = (s) => s,
+}) {
+  const pageOpsList = [];
+  let ops = [];
+  let y = 0;
+
+  const drawPageHeader = () => {
+    drawRect(ops, 0, 0, PAGE_W, 62, '0.06 0.09 0.16');
+    drawRect(ops, 0, 62, PAGE_W, 4, '0.816 0.455 0.380');
+
+    drawText(ops, shopName, MARGIN_X, 24, 13.5, { bold: true, rgb: '1 1 1' });
+    const subParts = [
+      shopAddress,
+      contactPhone ? `${t('Tel:')} ${contactPhone}` : '',
+      tinNumber ? `TIN: ${tinNumber}` : '',
+    ].filter(Boolean);
+    drawText(ops, subParts.join('  |  '), MARGIN_X, 39, 8, { rgb: '0.80 0.84 0.88' });
+    drawText(ops, t('Digital Store Management Portal'), MARGIN_X, 52, 7.6, { rgb: '0.58 0.64 0.72' });
+
+    drawText(ops, docTitle, PAGE_W - MARGIN_X, 25, 11.5, { bold: true, rgb: '1 1 1', align: 'right' });
+    drawText(ops, periodLabel, PAGE_W - MARGIN_X, 40, 8.3, { bold: true, rgb: '0.96 0.78 0.70', align: 'right' });
+    drawText(ops, `${t('Generated:')} ${generatedStr}`, PAGE_W - MARGIN_X, 52, 7.6, {
+      rgb: '0.80 0.84 0.88',
+      align: 'right',
+    });
+
+    y = 78;
+  };
+
+  const startNewPage = (isFirst = false) => {
+    if (!isFirst) {
+      pageOpsList.push(ops);
+      ops = [];
+    }
+    drawPageHeader();
+  };
+
+  const ensureSpace = (neededHeight) => {
+    if (y + neededHeight > PAGE_H - 46) {
+      startNewPage(false);
+      return true;
+    }
+    return false;
+  };
+
+  const drawSectionBanner = (title, subtitle = '') => {
+    ensureSpace(88);
+    const h = subtitle ? 30 : 22;
+    drawRect(ops, MARGIN_X, y, CONTENT_W, h, '0.94 0.96 0.99', '0.80 0.85 0.92', 0.7);
+    drawRect(ops, MARGIN_X, y, 4.5, h, '0.11 0.30 0.65');
+    drawText(ops, title, MARGIN_X + 12, y + 14.5, 10.2, { bold: true, rgb: '0.06 0.09 0.16' });
+    if (subtitle) {
+      drawText(ops, subtitle, MARGIN_X + 12, y + 25, 7.6, { rgb: '0.39 0.45 0.55' });
+    }
+    y += h + 8;
+  };
+
+  const drawKpiStrip = (cards) => {
+    if (!cards || cards.length === 0) return;
+    ensureSpace(50);
+    const gap = 10;
+    const cardW = (CONTENT_W - gap * (cards.length - 1)) / cards.length;
+    const cardH = 40;
+    cards.forEach((card, idx) => {
+      const cx = MARGIN_X + idx * (cardW + gap);
+      drawRect(
+        ops,
+        cx,
+        y,
+        cardW,
+        cardH,
+        card.bgRgb || '0.97 0.98 0.99',
+        card.borderRgb || '0.84 0.87 0.91',
+        0.7
+      );
+      drawText(ops, card.label, cx + 10, y + 14, 7.6, {
+        bold: true,
+        rgb: card.labelRgb || '0.39 0.45 0.55',
+        maxWidth: cardW - 18,
+      });
+      drawText(ops, card.value, cx + 10, y + 31, 11.2, {
+        bold: true,
+        rgb: card.valueRgb || '0.06 0.09 0.16',
+        maxWidth: cardW - 18,
+      });
+    });
+    y += cardH + 12;
+  };
+
+  const drawTable = ({ heading, columns, rows, totalRow = null, emptyMessage = '' }) => {
+    const colX = [];
+    let cx = MARGIN_X;
+    for (const col of columns) {
+      colX.push(cx);
+      cx += col.w;
+    }
+
+    const drawHeaderRow = (continued = false) => {
+      if (heading) {
+        drawText(
+          ops,
+          continued ? `${heading} (${t('Continued')})` : heading,
+          MARGIN_X,
+          y + 10,
+          8.8,
+          { bold: true, rgb: '0.12 0.22 0.42' }
+        );
+        y += 15;
+      }
+      drawRect(ops, MARGIN_X, y, CONTENT_W, 21, '0.12 0.16 0.23');
+      columns.forEach((col, i) => {
+        const align = col.align || 'left';
+        const tx = align === 'right' ? colX[i] + col.w - 5 : align === 'center' ? colX[i] + col.w / 2 : colX[i] + 5;
+        drawText(ops, col.label, tx, y + 13.5, 7.7, {
+          bold: true,
+          rgb: '1 1 1',
+          align,
+          maxWidth: col.w - 8,
+        });
+      });
+      y += 21;
+    };
+
+    ensureSpace(heading ? 64 : 48);
+    drawHeaderRow(false);
+
+    if (!rows || rows.length === 0) {
+      drawRect(ops, MARGIN_X, y, CONTENT_W, 26, '0.98 0.99 1.0', '0.86 0.89 0.93', 0.5);
+      drawText(ops, emptyMessage || t('No records found for the selected period.'), PAGE_W / 2, y + 16, 8.2, {
+        rgb: '0.45 0.51 0.59',
+        align: 'center',
+      });
+      y += 34;
+      return;
+    }
+
+    rows.forEach((row, idx) => {
+      const preparedCells = columns.map((col) => {
+        const raw = typeof col.value === 'function' ? col.value(row) : row[col.key];
+        const text = raw === null || raw === undefined ? '-' : String(raw);
+        const fontSize = col.fontSize || 7.8;
+        const isBold = typeof col.bold === 'function' ? col.bold(row) : Boolean(col.bold);
+        const lines = col.wrap ? wrapText(text, col.w - 10, fontSize, 2, isBold) : [truncateText(text, col.w - 10, fontSize, isBold)];
+        const rgb = typeof col.rgb === 'function' ? col.rgb(row) : col.rgb || '0.08 0.12 0.20';
+        return { lines, fontSize, isBold, rgb, align: col.align || 'left' };
+      });
+
+      const maxLines = Math.max(1, ...preparedCells.map((c) => c.lines.length));
+      const rowH = Math.max(19, maxLines * 9.5 + 8);
+
+      if (y + rowH > PAGE_H - 46) {
+        startNewPage(false);
+        drawHeaderRow(true);
+      }
+
+      const bgRgb = idx % 2 === 1 ? '0.97 0.98 0.99' : '1 1 1';
+      drawRect(ops, MARGIN_X, y, CONTENT_W, rowH, bgRgb, '0.88 0.90 0.93', 0.35);
+
+      preparedCells.forEach((cell, i) => {
+        const col = columns[i];
+        const tx =
+          cell.align === 'right'
+            ? colX[i] + col.w - 5
+            : cell.align === 'center'
+            ? colX[i] + col.w / 2
+            : colX[i] + 5;
+        cell.lines.forEach((line, li) => {
+          drawText(ops, line, tx, y + 11.8 + li * 9.5, cell.fontSize, {
+            bold: cell.isBold,
+            rgb: cell.rgb,
+            align: cell.align,
+          });
+        });
+      });
+
+      y += rowH;
+    });
+
+    if (totalRow) {
+      if (y + 24 > PAGE_H - 46) {
+        startNewPage(false);
+        drawHeaderRow(true);
+      }
+      drawRect(ops, MARGIN_X, y, CONTENT_W, 23, '0.92 0.95 0.98', '0.55 0.62 0.72', 0.75);
+      columns.forEach((col, i) => {
+        const val = totalRow[col.key];
+        if (val === undefined || val === null || val === '') return;
+        const align = col.align || 'left';
+        const tx = align === 'right' ? colX[i] + col.w - 5 : align === 'center' ? colX[i] + col.w / 2 : colX[i] + 5;
+        const rgb =
+          (totalRow._colors && totalRow._colors[col.key]) ||
+          '0.06 0.09 0.16';
+        drawText(ops, String(val), tx, y + 14.8, 8.1, {
+          bold: true,
+          rgb,
+          align,
+          maxWidth: col.w - 8,
+        });
+      });
+      y += 23;
+    }
+
+    y += 12;
+  };
+
+  const finalize = () => {
+    pageOpsList.push(ops);
+    const totalPages = pageOpsList.length;
+    const finalizedStreams = pageOpsList.map((pOps, idx) => {
+      const fOps = [...pOps];
+      drawLine(fOps, MARGIN_X, PAGE_H - 32, PAGE_W - MARGIN_X, PAGE_H - 32, '0.85 0.88 0.92', 0.6);
+      drawText(
+        fOps,
+        `${shopName} - ${footerTitle} - Developed by SOFT-LINK Africa Team`,
+        MARGIN_X,
+        PAGE_H - 18,
+        7.4,
+        { rgb: '0.45 0.51 0.59' }
+      );
+      drawText(
+        fOps,
+        `${t('Page')} ${idx + 1} / ${totalPages}`,
+        PAGE_W - MARGIN_X,
+        PAGE_H - 18,
+        7.8,
+        { bold: true, rgb: '0.28 0.34 0.42', align: 'right' }
+      );
+      return fOps.join('\n');
+    });
+    return {
+      blob: assemblePdfDocument(finalizedStreams),
+      pageCount: totalPages,
+    };
+  };
+
+  startNewPage(true);
+  return { drawSectionBanner, drawKpiStrip, drawTable, ensureSpace, finalize };
+}
+
+export function buildBusinessReportPdf({
+  reportData,
+  scope = 'full',
+  activeTab = 'sales',
+  startDate = '',
+  endDate = '',
+  settings = {},
+  isAdmin = false,
+  t = (s) => s,
+}) {
+  const shopName = settings?.shop_name || 'KAMPANGO PHONES AND ELECTRONICS';
+  const shopAddress = settings?.shop_address || 'Dar es Salaam, Tanzania';
+  const contactPhone = settings?.contact_phone || '';
+  const tinNumber = settings?.tin_number || '';
+  const generatedStr = formatDate(new Date().toISOString(), true);
+  const periodLabel = t('Period: {start} to {end}', { start: startDate, end: endDate });
+
+  const canSeeInventory = Boolean(isAdmin && reportData?.inventory_report);
+  const canSeeProfitLoss = Boolean(isAdmin && reportData?.financials_permitted && reportData?.profit_loss_report);
+
+  const tabTitles = {
+    sales: t('Sales & Products Report'),
+    employees: t('Sales by Employee Report'),
+    expenses: t('Expenses Report'),
+    inventory: t('Inventory & Valuation Report'),
+    finance: t('Profit & Loss Report'),
+  };
+
+  const docTitle =
+    scope === 'full'
+      ? t('COMPLETE BUSINESS & FINANCIAL REPORT')
+      : (tabTitles[activeTab] || t('BUSINESS REPORT')).toUpperCase();
+
+  const footerTitle =
+    scope === 'full' ? t('Complete Business Report') : tabTitles[activeTab] || t('Business Report');
+
+  const pdf = createReportPdfBuilder({
+    shopName,
+    shopAddress,
+    contactPhone,
+    tinNumber,
+    docTitle,
+    periodLabel,
+    generatedStr,
+    footerTitle,
+    t,
+  });
+
+  const sectionsIncluded = [];
+  let sectionNum = 0;
+
+  const shouldInclude = (sectionKey) => {
+    if (sectionKey === 'inventory' && !canSeeInventory) return false;
+    if (sectionKey === 'finance' && !canSeeProfitLoss) return false;
+    if (scope === 'full') return true;
+    return activeTab === sectionKey;
+  };
+
+  // --------------------------------------------------------------------------
+  // SECTION 1: SALES & PRODUCTS (ONLY SOLD & CREDITED ITEMS — NO UNSOLD ITEMS)
+  // --------------------------------------------------------------------------
+  if (shouldInclude('sales')) {
+    sectionNum += 1;
+    sectionsIncluded.push('sales');
+    const daily = reportData?.sales_report?.daily_sales || [];
+    const cashItems = reportData?.sales_report?.cash_products_daily || [];
+    const creditItems = reportData?.sales_report?.credit_products_daily || [];
+
+    const sumCash = daily.reduce((s, r) => s + Number(r.cash_sales_total || 0), 0);
+    const sumCredit = daily.reduce((s, r) => s + Number(r.credit_sales_total || 0), 0);
+    const sumCreditPaid = daily.reduce((s, r) => s + Number(r.credit_paid_total || 0), 0);
+    const sumCreditRem = daily.reduce((s, r) => s + Number(r.credit_remaining_total || 0), 0);
+    const sumDayTotal = daily.reduce((s, r) => s + Number(r.day_total || 0), 0);
+
+    pdf.drawSectionBanner(
+      `${sectionNum}. ${t('Sales & Products')}`,
+      t('Daily sales totals, cash-only sold products, and credit sales with paid & remaining balances')
+    );
+
+    pdf.drawKpiStrip([
+      { label: t('Total Period Sales'), value: formatTZS(sumDayTotal), valueRgb: '0.11 0.30 0.65' },
+      { label: t('Cash-Only Sales'), value: formatTZS(sumCash), bgRgb: '0.94 0.99 0.96', borderRgb: '0.68 0.89 0.78', valueRgb: '0.04 0.48 0.30' },
+      { label: t('Credit Sales (Paid)'), value: `${formatTZS(sumCredit)} (${formatTZS(sumCreditPaid)})`, valueRgb: '0.68 0.35 0.05' },
+      { label: t('Credit Remaining'), value: formatTZS(sumCreditRem), bgRgb: '0.99 0.95 0.95', borderRgb: '0.94 0.72 0.72', valueRgb: '0.75 0.10 0.10' },
+    ]);
+
+    pdf.drawTable({
+      heading: t('Daily Sales Totals by Day'),
+      columns: [
+        { key: 'sale_day', label: t('Date'), w: 86, value: (r) => formatDate(r.sale_day), bold: true },
+        { key: 'transactions_count', label: t('Sales Count'), w: 64, align: 'center', value: (r) => r.transactions_count },
+        { key: 'cash_sales_total', label: t('Cash Sales'), w: 124, align: 'right', value: (r) => formatTZS(r.cash_sales_total), rgb: '0.04 0.48 0.30' },
+        { key: 'credit_sales_total', label: t('Credit Sales'), w: 124, align: 'right', value: (r) => formatTZS(r.credit_sales_total) },
+        { key: 'credit_paid_total', label: t('Credit Paid'), w: 124, align: 'right', value: (r) => formatTZS(r.credit_paid_total), rgb: '0.04 0.48 0.30' },
+        { key: 'credit_remaining_total', label: t('Credit Remaining'), w: 124, align: 'right', value: (r) => formatTZS(r.credit_remaining_total), rgb: '0.75 0.10 0.10' },
+        { key: 'day_total', label: t('Daily Total'), w: 124, align: 'right', bold: true, value: (r) => formatTZS(r.day_total) },
+      ],
+      rows: daily,
+      totalRow: {
+        sale_day: t('GRAND TOTAL'),
+        transactions_count: daily.reduce((s, r) => s + Number(r.transactions_count || 0), 0),
+        cash_sales_total: formatTZS(sumCash),
+        credit_sales_total: formatTZS(sumCredit),
+        credit_paid_total: formatTZS(sumCreditPaid),
+        credit_remaining_total: formatTZS(sumCreditRem),
+        day_total: formatTZS(sumDayTotal),
+        _colors: {
+          cash_sales_total: '0.04 0.48 0.30',
+          credit_remaining_total: '0.75 0.10 0.10',
+          day_total: '0.11 0.30 0.65',
+        },
+      },
+      emptyMessage: t('No sales recorded in this period.'),
+    });
+
+    pdf.drawTable({
+      heading: t('Products Sold by Cash Only (By Day)'),
+      columns: [
+        { key: 'sale_day', label: t('Date'), w: 84, value: (r) => formatDate(r.sale_day), bold: true },
+        { key: 'sku', label: t('SKU'), w: 86, value: (r) => r.sku || '-' },
+        { key: 'product_name', label: t('Product'), w: 240, wrap: true, bold: true, value: (r) => r.product_name },
+        { key: 'category_name', label: t('Category'), w: 140, wrap: true, value: (r) => t(r.category_name) },
+        { key: 'qty_sold', label: t('Qty Sold'), w: 80, align: 'right', value: (r) => formatQtyWithUnit(r.qty_sold, r.unit) },
+        { key: 'cash_total', label: t('Cash Total'), w: 140, align: 'right', bold: true, rgb: '0.04 0.48 0.30', value: (r) => formatTZS(r.cash_total) },
+      ],
+      rows: cashItems,
+      totalRow: {
+        sale_day: t('GRAND TOTAL'),
+        qty_sold: formatQtyNumber(cashItems.reduce((s, r) => s + Number(r.qty_sold || 0), 0)),
+        cash_total: formatTZS(cashItems.reduce((s, r) => s + Number(r.cash_total || 0), 0)),
+        _colors: { cash_total: '0.04 0.48 0.30' },
+      },
+      emptyMessage: t('No cash-only product sales recorded in this period.'),
+    });
+
+    pdf.drawTable({
+      heading: t('Products Sold on Credit (By Day)'),
+      columns: [
+        { key: 'sale_day', label: t('Date'), w: 74, value: (r) => formatDate(r.sale_day), bold: true },
+        { key: 'receipt_number', label: t('Receipt #'), w: 82, value: (r) => r.receipt_number || '-' },
+        { key: 'customer_name', label: t('Customer'), w: 116, wrap: true, value: (r) => t(r.customer_name) },
+        { key: 'product_name', label: t('Product'), w: 160, wrap: true, bold: true, value: (r) => r.product_name },
+        { key: 'qty_sold', label: t('Qty'), w: 52, align: 'right', value: (r) => formatQtyNumber(r.qty_sold) },
+        { key: 'line_total', label: t('Credit Total'), w: 96, align: 'right', value: (r) => formatTZS(r.line_total) },
+        { key: 'amount_paid', label: t('Amount Paid'), w: 95, align: 'right', rgb: '0.04 0.48 0.30', value: (r) => formatTZS(r.amount_paid) },
+        { key: 'amount_remaining', label: t('Remaining'), w: 95, align: 'right', bold: true, rgb: '0.75 0.10 0.10', value: (r) => formatTZS(r.amount_remaining) },
+      ],
+      rows: creditItems,
+      totalRow: {
+        sale_day: t('GRAND TOTAL'),
+        qty_sold: formatQtyNumber(creditItems.reduce((s, r) => s + Number(r.qty_sold || 0), 0)),
+        line_total: formatTZS(creditItems.reduce((s, r) => s + Number(r.line_total || 0), 0)),
+        amount_paid: formatTZS(creditItems.reduce((s, r) => s + Number(r.amount_paid || 0), 0)),
+        amount_remaining: formatTZS(creditItems.reduce((s, r) => s + Number(r.amount_remaining || 0), 0)),
+        _colors: { amount_paid: '0.04 0.48 0.30', amount_remaining: '0.75 0.10 0.10' },
+      },
+      emptyMessage: t('No credit sales recorded in this period.'),
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // SECTION 2: SALES BY EMPLOYEE & ADMIN (DAILY CASH/CREDIT + PRODUCTS)
+  // --------------------------------------------------------------------------
+  if (shouldInclude('employees')) {
+    sectionNum += 1;
+    sectionsIncluded.push('employees');
+    const empDaily = reportData?.employee_report?.daily_sales || [];
+    const empProducts = reportData?.employee_report?.products_daily || [];
+
+    pdf.drawSectionBanner(
+      `${sectionNum}. ${t('Sales by Employee')}`,
+      t('Daily cash and credit sales and products sold by both Employees and Admin')
+    );
+
+    pdf.drawTable({
+      heading: t('Cash & Credit Sales by Seller (Daily)'),
+      columns: [
+        { key: 'sale_day', label: t('Date'), w: 76, value: (r) => formatDate(r.sale_day), bold: true },
+        { key: 'full_name', label: t('Seller Name'), w: 134, wrap: true, bold: true, value: (r) => r.full_name },
+        { key: 'role_name', label: t('Role'), w: 76, value: (r) => t(r.role_name) },
+        { key: 'transactions_count', label: t('Sales'), w: 48, align: 'center', value: (r) => r.transactions_count },
+        { key: 'cash_sales', label: t('Cash Sales'), w: 88, align: 'right', rgb: '0.04 0.48 0.30', value: (r) => formatTZS(r.cash_sales) },
+        { key: 'credit_sales', label: t('Credit Sales'), w: 88, align: 'right', value: (r) => formatTZS(r.credit_sales) },
+        { key: 'credit_paid', label: t('Credit Paid'), w: 86, align: 'right', rgb: '0.04 0.48 0.30', value: (r) => formatTZS(r.credit_paid) },
+        { key: 'credit_remaining', label: t('Remaining'), w: 86, align: 'right', rgb: '0.75 0.10 0.10', value: (r) => formatTZS(r.credit_remaining) },
+        { key: 'total_sales', label: t('Total Sales'), w: 88, align: 'right', bold: true, value: (r) => formatTZS(r.total_sales) },
+      ],
+      rows: empDaily,
+      totalRow: {
+        sale_day: t('GRAND TOTAL'),
+        transactions_count: empDaily.reduce((s, r) => s + Number(r.transactions_count || 0), 0),
+        cash_sales: formatTZS(empDaily.reduce((s, r) => s + Number(r.cash_sales || 0), 0)),
+        credit_sales: formatTZS(empDaily.reduce((s, r) => s + Number(r.credit_sales || 0), 0)),
+        credit_paid: formatTZS(empDaily.reduce((s, r) => s + Number(r.credit_paid || 0), 0)),
+        credit_remaining: formatTZS(empDaily.reduce((s, r) => s + Number(r.credit_remaining || 0), 0)),
+        total_sales: formatTZS(empDaily.reduce((s, r) => s + Number(r.total_sales || 0), 0)),
+        _colors: { cash_sales: '0.04 0.48 0.30', credit_remaining: '0.75 0.10 0.10' },
+      },
+      emptyMessage: t('No employee or admin sales recorded in this period.'),
+    });
+
+    pdf.drawTable({
+      heading: t('Products Sold by Employee & Admin (Daily)'),
+      columns: [
+        { key: 'sale_day', label: t('Date'), w: 76, value: (r) => formatDate(r.sale_day), bold: true },
+        { key: 'full_name', label: t('Seller Name'), w: 120, wrap: true, bold: true, value: (r) => r.full_name },
+        { key: 'role_name', label: t('Role'), w: 72, value: (r) => t(r.role_name) },
+        { key: 'product_name', label: t('Product'), w: 178, wrap: true, value: (r) => r.product_name },
+        { key: 'category_name', label: t('Category'), w: 104, wrap: true, value: (r) => t(r.category_name) },
+        { key: 'sale_type', label: t('Sale Type'), w: 56, align: 'center', value: (r) => (r.sale_type === 'cash' ? t('Cash') : t('Credit')), rgb: (r) => (r.sale_type === 'cash' ? '0.04 0.48 0.30' : '0.68 0.35 0.05') },
+        { key: 'qty_sold', label: t('Qty'), w: 58, align: 'right', value: (r) => formatQtyNumber(r.qty_sold) },
+        { key: 'total_amount', label: t('Total Amount'), w: 106, align: 'right', bold: true, value: (r) => formatTZS(r.total_amount) },
+      ],
+      rows: empProducts,
+      totalRow: {
+        sale_day: t('GRAND TOTAL'),
+        qty_sold: formatQtyNumber(empProducts.reduce((s, r) => s + Number(r.qty_sold || 0), 0)),
+        total_amount: formatTZS(empProducts.reduce((s, r) => s + Number(r.total_amount || 0), 0)),
+      },
+      emptyMessage: t('No products sold by sellers in this period.'),
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // SECTION 3: EXPENSES REPORT (DAILY TOTALS + CUMULATIVE + FULL DETAILS)
+  // --------------------------------------------------------------------------
+  if (shouldInclude('expenses')) {
+    sectionNum += 1;
+    sectionsIncluded.push('expenses');
+    const expDaily = reportData?.expenses_report?.daily_totals || [];
+    const expEntries = reportData?.expenses_report?.entries || [];
+    const expTotals = reportData?.expenses_report?.totals || {};
+
+    pdf.drawSectionBanner(
+      `${sectionNum}. ${t('Expenses Report')}`,
+      t('All daily operating expenses with full details and cumulative totals up to {date}', { date: endDate })
+    );
+
+    pdf.drawKpiStrip([
+      { label: t('Total Expenses up to {date}', { date: endDate }), value: formatTZS(expTotals.grand_total || 0), bgRgb: '0.99 0.96 0.94', borderRgb: '0.95 0.78 0.56', valueRgb: '0.72 0.25 0.05' },
+      { label: t('Expense Days'), value: String(expTotals.days_count || 0) },
+      { label: t('Total Expense Entries'), value: String(expTotals.entries_count || 0) },
+    ]);
+
+    pdf.drawTable({
+      heading: t('Daily Expense Totals up to Report Date'),
+      columns: [
+        { key: 'expense_date', label: t('Date'), w: 150, value: (r) => formatDate(r.expense_date), bold: true },
+        { key: 'entries_count', label: t('Entries Count'), w: 120, align: 'center', value: (r) => r.entries_count },
+        { key: 'day_total', label: t('Daily Total (TZS)'), w: 250, align: 'right', bold: true, rgb: '0.72 0.25 0.05', value: (r) => formatTZS(r.day_total) },
+        { key: 'running_total', label: t('Cumulative Total (TZS)'), w: 250, align: 'right', bold: true, value: (r) => formatTZS(r.running_total) },
+      ],
+      rows: expDaily,
+      totalRow: {
+        expense_date: t('GRAND TOTAL'),
+        entries_count: expTotals.entries_count || 0,
+        day_total: formatTZS(expTotals.grand_total || 0),
+        running_total: formatTZS(expTotals.grand_total || 0),
+        _colors: { day_total: '0.72 0.25 0.05' },
+      },
+      emptyMessage: t('No operating expenses recorded in this period.'),
+    });
+
+    pdf.drawTable({
+      heading: t('Detailed Operating Expenses by Day'),
+      columns: [
+        { key: 'expense_date', label: t('Date'), w: 72, value: (r) => formatDate(r.expense_date), bold: true },
+        { key: 'reference_number', label: t('Ref #'), w: 72, value: (r) => r.reference_number || '-' },
+        { key: 'title', label: t('Expense Title'), w: 136, wrap: true, bold: true, value: (r) => r.title },
+        { key: 'category', label: t('Category'), w: 94, wrap: true, value: (r) => t(r.category) },
+        { key: 'description', label: t('Description'), w: 150, wrap: true, value: (r) => r.description || '-' },
+        { key: 'payment_method', label: t('Payment'), w: 72, value: (r) => t(r.payment_method) },
+        { key: 'recorded_by_name', label: t('Recorded By'), w: 84, wrap: true, value: (r) => r.recorded_by_name || '-' },
+        { key: 'amount', label: t('Amount'), w: 90, align: 'right', bold: true, rgb: '0.72 0.25 0.05', value: (r) => formatTZS(r.amount) },
+      ],
+      rows: expEntries,
+      totalRow: {
+        expense_date: t('GRAND TOTAL'),
+        amount: formatTZS(expTotals.grand_total || 0),
+        _colors: { amount: '0.72 0.25 0.05' },
+      },
+      emptyMessage: t('No operating expenses recorded in this period.'),
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // SECTION 4: INVENTORY & VALUATION (STRICTLY ADMIN ONLY)
+  // --------------------------------------------------------------------------
+  if (shouldInclude('inventory')) {
+    sectionNum += 1;
+    sectionsIncluded.push('inventory');
+    const invItems = reportData?.inventory_report?.items || [];
+    const invCats = reportData?.inventory_report?.by_category || [];
+    const invTotals = reportData?.inventory_report?.totals || {};
+
+    pdf.drawSectionBanner(
+      `${sectionNum}. ${t('Inventory & Valuation')} (${t('Admin Only')})`,
+      t('Warehouse stock quantities, total stock valuation per product, and sold vs remaining counts by product & category')
+    );
+
+    pdf.drawKpiStrip([
+      { label: t('Total Units in Warehouse'), value: formatQtyNumber(invTotals.total_units_in_warehouse || 0), valueRgb: '0.11 0.30 0.65' },
+      { label: t('Total Units Sold'), value: formatQtyNumber(invTotals.total_sold_all_time || 0), valueRgb: '0.04 0.48 0.30' },
+      { label: t('Warehouse Cost Value'), value: formatTZS(invTotals.total_cost_value || 0) },
+      { label: t('Warehouse Retail Value'), value: formatTZS(invTotals.total_retail_value || 0), bgRgb: '0.94 0.99 0.96', borderRgb: '0.68 0.89 0.78', valueRgb: '0.04 0.48 0.30' },
+    ]);
+
+    pdf.drawTable({
+      heading: t('Warehouse Stock & Valuation per Product'),
+      columns: [
+        { key: 'sku', label: t('SKU'), w: 74, value: (r) => r.sku || '-' },
+        { key: 'name', label: t('Product'), w: 154, wrap: true, bold: true, value: (r) => r.name },
+        { key: 'category_name', label: t('Category'), w: 96, wrap: true, value: (r) => t(r.category_name) },
+        { key: 'sold_in_period', label: t('Sold (Per.)'), w: 56, align: 'right', value: (r) => formatQtyNumber(r.sold_in_period) },
+        { key: 'total_sold_all_time', label: t('Total Sold'), w: 58, align: 'right', value: (r) => formatQtyNumber(r.total_sold_all_time) },
+        { key: 'remaining_stock', label: t('In Stock'), w: 64, align: 'right', bold: true, value: (r) => formatQtyNumber(r.remaining_stock) },
+        { key: 'unit_cost', label: t('Unit Cost'), w: 86, align: 'right', value: (r) => formatTZS(r.unit_cost) },
+        { key: 'total_cost_value', label: t('Cost Value'), w: 91, align: 'right', bold: true, value: (r) => formatTZS(r.total_cost_value) },
+        { key: 'total_retail_value', label: t('Retail Value'), w: 91, align: 'right', rgb: '0.04 0.48 0.30', value: (r) => formatTZS(r.total_retail_value) },
+      ],
+      rows: invItems,
+      totalRow: {
+        sku: t('GRAND TOTAL'),
+        name: `${invTotals.total_products || invItems.length} ${t('Products')}`,
+        sold_in_period: formatQtyNumber(invTotals.total_sold_in_period || 0),
+        total_sold_all_time: formatQtyNumber(invTotals.total_sold_all_time || 0),
+        remaining_stock: formatQtyNumber(invTotals.total_units_in_warehouse || 0),
+        total_cost_value: formatTZS(invTotals.total_cost_value || 0),
+        total_retail_value: formatTZS(invTotals.total_retail_value || 0),
+        _colors: { total_retail_value: '0.04 0.48 0.30' },
+      },
+      emptyMessage: t('No active inventory products found.'),
+    });
+
+    pdf.drawTable({
+      heading: t('Sold vs Remaining Stock by Category'),
+      columns: [
+        { key: 'category_name', label: t('Category'), w: 180, wrap: true, bold: true, value: (r) => t(r.category_name) },
+        { key: 'products_count', label: t('Products'), w: 66, align: 'center', value: (r) => r.products_count },
+        { key: 'sold_in_period', label: t('Sold (Period)'), w: 84, align: 'right', value: (r) => formatQtyNumber(r.sold_in_period) },
+        { key: 'total_sold_all_time', label: t('Total Sold'), w: 84, align: 'right', value: (r) => formatQtyNumber(r.total_sold_all_time) },
+        { key: 'remaining_stock', label: t('Remaining in Stock'), w: 104, align: 'right', bold: true, value: (r) => formatQtyNumber(r.remaining_stock) },
+        { key: 'total_cost_value', label: t('Stock Cost Value'), w: 126, align: 'right', bold: true, value: (r) => formatTZS(r.total_cost_value) },
+        { key: 'total_retail_value', label: t('Stock Retail Value'), w: 126, align: 'right', rgb: '0.04 0.48 0.30', value: (r) => formatTZS(r.total_retail_value) },
+      ],
+      rows: invCats,
+      totalRow: {
+        category_name: t('GRAND TOTAL'),
+        products_count: invTotals.total_products || 0,
+        sold_in_period: formatQtyNumber(invTotals.total_sold_in_period || 0),
+        total_sold_all_time: formatQtyNumber(invTotals.total_sold_all_time || 0),
+        remaining_stock: formatQtyNumber(invTotals.total_units_in_warehouse || 0),
+        total_cost_value: formatTZS(invTotals.total_cost_value || 0),
+        total_retail_value: formatTZS(invTotals.total_retail_value || 0),
+        _colors: { total_retail_value: '0.04 0.48 0.30' },
+      },
+      emptyMessage: t('No category inventory data available.'),
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // SECTION 5: PROFIT & LOSS (STRICTLY ADMIN ONLY)
+  // --------------------------------------------------------------------------
+  if (shouldInclude('finance')) {
+    sectionNum += 1;
+    sectionsIncluded.push('finance');
+    const plRows = reportData?.profit_loss_report?.by_product || [];
+    const plTotals = reportData?.profit_loss_report?.totals || {};
+    const overallNet = Number(plTotals.overall_net_profit_loss || 0);
+
+    pdf.drawSectionBanner(
+      `${sectionNum}. ${t('Profit & Loss')} (${t('Admin Only')})`,
+      t('Product-by-product profit and loss breakdown (including below-cost sales and damaged/missing stock) and overall business net P&L')
+    );
+
+    pdf.drawKpiStrip([
+      { label: t('Total Profit Across All Products'), value: formatTZS(plTotals.total_product_profit || 0), bgRgb: '0.94 0.99 0.96', borderRgb: '0.68 0.89 0.78', valueRgb: '0.04 0.48 0.30' },
+      { label: t('Total Loss Across All Products'), value: formatTZS(plTotals.total_product_loss || 0), bgRgb: '0.99 0.95 0.95', borderRgb: '0.94 0.72 0.72', valueRgb: '0.75 0.10 0.10' },
+      { label: t('Operating Expenses'), value: formatTZS(plTotals.operating_expenses || 0), valueRgb: '0.68 0.35 0.05' },
+      {
+        label: t('Overall Net Profit / Loss'),
+        value: formatTZS(overallNet),
+        bgRgb: overallNet >= 0 ? '0.93 0.96 1.0' : '0.99 0.95 0.95',
+        borderRgb: overallNet >= 0 ? '0.65 0.78 0.96' : '0.94 0.72 0.72',
+        valueRgb: overallNet >= 0 ? '0.11 0.30 0.65' : '0.75 0.10 0.10',
+      },
+    ]);
+
+    pdf.drawTable({
+      heading: t('Profit & Loss by Product'),
+      columns: [
+        { key: 'sku', label: t('SKU'), w: 70, value: (r) => r.sku || '-' },
+        { key: 'product_name', label: t('Product'), w: 146, wrap: true, bold: true, value: (r) => r.product_name },
+        { key: 'category_name', label: t('Category'), w: 92, wrap: true, value: (r) => t(r.category_name) },
+        { key: 'qty_sold', label: t('Qty'), w: 48, align: 'right', value: (r) => formatQtyNumber(r.qty_sold) },
+        { key: 'revenue', label: t('Revenue'), w: 84, align: 'right', value: (r) => formatTZS(r.revenue) },
+        { key: 'cogs', label: t('Cost / COGS'), w: 84, align: 'right', value: (r) => formatTZS(r.cogs) },
+        { key: 'total_profit', label: t('Profit'), w: 82, align: 'right', bold: true, rgb: '0.04 0.48 0.30', value: (r) => formatTZS(r.total_profit) },
+        { key: 'total_loss', label: t('Loss'), w: 82, align: 'right', bold: true, rgb: (r) => (Number(r.total_loss) > 0 ? '0.75 0.10 0.10' : '0.45 0.51 0.59'), value: (r) => formatTZS(r.total_loss) },
+        { key: 'net_profit_loss', label: t('Net P&L'), w: 82, align: 'right', bold: true, rgb: (r) => (Number(r.net_profit_loss) >= 0 ? '0.04 0.48 0.30' : '0.75 0.10 0.10'), value: (r) => formatTZS(r.net_profit_loss) },
+      ],
+      rows: plRows,
+      totalRow: {
+        sku: t('GRAND TOTAL'),
+        qty_sold: formatQtyNumber(plRows.reduce((s, r) => s + Number(r.qty_sold || 0), 0)),
+        revenue: formatTZS(plRows.reduce((s, r) => s + Number(r.revenue || 0), 0)),
+        cogs: formatTZS(plRows.reduce((s, r) => s + Number(r.cogs || 0), 0)),
+        total_profit: formatTZS(plTotals.total_product_profit || 0),
+        total_loss: formatTZS(plTotals.total_product_loss || 0),
+        net_profit_loss: formatTZS(
+          Number(plTotals.total_product_profit || 0) - Number(plTotals.total_product_loss || 0)
+        ),
+        _colors: {
+          total_profit: '0.04 0.48 0.30',
+          total_loss: '0.75 0.10 0.10',
+          net_profit_loss:
+            Number(plTotals.total_product_profit || 0) - Number(plTotals.total_product_loss || 0) >= 0
+              ? '0.04 0.48 0.30'
+              : '0.75 0.10 0.10',
+        },
+      },
+      emptyMessage: t('No product profit or loss recorded in this period.'),
+    });
+
+    const summaryRows = [
+      { label: t('Total Profit Across All Products'), amount: formatTZS(plTotals.total_product_profit || 0), color: '0.04 0.48 0.30' },
+      { label: t('Less: Sales Margin Loss (Sold Below Cost)'), amount: `-${formatTZS(plTotals.total_sales_loss || 0)}`, color: '0.75 0.10 0.10' },
+      { label: t('Less: Stock Loss (Damaged / Missing / Lost Stock)'), amount: `-${formatTZS(plTotals.total_stock_loss || 0)}`, color: '0.75 0.10 0.10' },
+      { label: t('Less: Operating Expenses (Total in Period)'), amount: `-${formatTZS(plTotals.operating_expenses || 0)}`, color: '0.68 0.35 0.05' },
+    ];
+    pdf.drawTable({
+      heading: t('Overall Business Profit & Loss Summary'),
+      columns: [
+        { key: 'label', label: t('Financial Line Item'), w: 530, bold: true, value: (r) => r.label },
+        { key: 'amount', label: t('Amount (TZS)'), w: 240, align: 'right', bold: true, rgb: (r) => r.color, value: (r) => r.amount },
+      ],
+      rows: summaryRows,
+      totalRow: {
+        label: t('OVERALL NET PROFIT / LOSS'),
+        amount: formatTZS(overallNet),
+        _colors: { amount: overallNet >= 0 ? '0.11 0.30 0.65' : '0.75 0.10 0.10' },
+      },
+    });
+  }
+
+  const { blob, pageCount } = pdf.finalize();
+  const scopeSlug = scope === 'full' ? 'Complete_Report' : `${activeTab}_Report`;
+  const filename = `KAMPANGO_${scopeSlug}_${startDate}_to_${endDate}.pdf`;
+  const file =
+    typeof File !== 'undefined'
+      ? new File([blob], filename, { type: 'application/pdf' })
+      : null;
+
+  return { blob, file, filename, pageCount, sectionsIncluded };
+}
+
+export function downloadBusinessReportPdf(options) {
+  const result = buildBusinessReportPdf(options);
+  triggerBlobDownload(result.blob, result.filename);
+  return result;
+}
+
+export function openBusinessReportPdfPreview(options) {
+  const result = buildBusinessReportPdf(options);
+  const url = URL.createObjectURL(result.blob);
+  window.open(url, '_blank', 'noopener,noreferrer');
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  return result;
+}
+
+export async function shareBusinessReportPdf(options) {
+  const { t = (s) => s, startDate = '', endDate = '', scope = 'full' } = options;
+  const result = buildBusinessReportPdf(options);
+  const { blob, file, filename, pageCount, sectionsIncluded } = result;
+  const shareTitle =
+    scope === 'full'
+      ? t('KAMPANGO Complete Report ({start} to {end})', { start: startDate, end: endDate })
+      : t('KAMPANGO Business Report ({start} to {end})', { start: startDate, end: endDate });
+
+  // Share ONLY as a genuine binary PDF document (NO plain text!)
+  if (
+    typeof navigator !== 'undefined' &&
+    file &&
+    typeof navigator.canShare === 'function' &&
+    navigator.canShare({ files: [file] }) &&
+    typeof navigator.share === 'function'
+  ) {
+    try {
+      await navigator.share({
+        files: [file],
+        title: shareTitle,
+      });
+      return { status: 'shared', filename, pageCount, sectionsIncluded };
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return { status: 'cancelled', filename, pageCount, sectionsIncluded };
+      }
+      // Fall through to PDF file download fallback if share sheet throws
+    }
+  }
+
+  triggerBlobDownload(blob, filename);
+  return { status: 'downloaded_fallback', filename, pageCount, sectionsIncluded };
+}
