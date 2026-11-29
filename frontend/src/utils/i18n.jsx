@@ -1748,8 +1748,10 @@ export const SW_DICTIONARY = {
   'Send Debt Reminder via WhatsApp': 'Tuma Ukumbusho wa Deni kwa WhatsApp',
   'Send Debt Reminder via SMS': 'Tuma Ukumbusho wa Deni kwa SMS',
   ' (Due Date: {date})': ' (Tarehe ya Kulipa: {date})',
-  'Hello {name}, this is a friendly payment reminder from KAMPANGO PHONES AND ELECTRONICS regarding Invoice {receipt}. Your remaining balance is {balance}{duePart}. Thank you for your business!': 'Habari {name}, huu ni ukumbusho wa malipo kutoka KAMPANGO PHONES AND ELECTRONICS kuhusu ankara {receipt}. Baki ya deni lako ni {balance}{duePart}. Asante kwa kufanya biashara nasi!',
-  'Hello {name}, this is a friendly payment reminder from KAMPANGO PHONES AND ELECTRONICS. Your total outstanding balance is {balance}{duePart}. Thank you for your business!': 'Habari {name}, huu ni ukumbusho wa malipo kutoka KAMPANGO PHONES AND ELECTRONICS. Jumla ya deni lako linalobaki ni {balance}{duePart}. Asante kwa kufanya biashara nasi!',
+  'Invoice {receipt}': 'Ankara {receipt}',
+  'Credit Purchase': 'Bidhaa ya Mkopo',
+  'Hello {name}, this is a payment reminder from KAMPANGO PHONES AND ELECTRONICS regarding your credit for {product} purchased on {saleDate}. Your remaining balance is {balance}{duePart}. Thank you for doing business with us!': 'Habari {name}, huu ni ukumbusho wa malipo kutoka KAMPANGO PHONES AND ELECTRONICS kuhusu Deni la {product} Uliokopa {saleDate}. Baki ya deni lako ni {balance}{duePart}. Asante kwa kufanya biashara nasi!',
+  'Hello {name}, this is a payment reminder from KAMPANGO PHONES AND ELECTRONICS regarding your credit for {product}. Your remaining balance is {balance}{duePart}. Thank you for doing business with us!': 'Habari {name}, huu ni ukumbusho wa malipo kutoka KAMPANGO PHONES AND ELECTRONICS kuhusu Deni la {product}. Baki ya deni lako ni {balance}{duePart}. Asante kwa kufanya biashara nasi!',
 };
 
 // Build case-insensitive lookup map for SW_DICTIONARY

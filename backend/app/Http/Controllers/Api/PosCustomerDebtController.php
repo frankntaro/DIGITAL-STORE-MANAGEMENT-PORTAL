@@ -818,7 +818,18 @@ class PosCustomerDebtController extends BaseApiController
         }
 
         $salesStmt = $pdo->prepare("
-            SELECT s.*, u.`full_name` AS cashier_name
+            SELECT s.*, u.`full_name` AS cashier_name,
+                   (
+                     SELECT GROUP_CONCAT(
+                       CASE
+                         WHEN si.`quantity` > 1 THEN CONCAT(si.`product_name_snapshot`, ' (x', TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM CAST(si.`quantity` AS CHAR))), ')')
+                         ELSE si.`product_name_snapshot`
+                       END
+                       ORDER BY si.`id` ASC SEPARATOR ', '
+                     )
+                     FROM `sale_items` si
+                     WHERE si.`sale_id` = s.`id`
+                   ) AS product_names
             FROM `sales` s
             LEFT JOIN `users` u ON u.`id` = s.`user_id`
             WHERE s.`customer_id` = ?
@@ -826,6 +837,14 @@ class PosCustomerDebtController extends BaseApiController
         ");
         $salesStmt->execute([$customerId]);
         $sales = $salesStmt->fetchAll();
+
+        $isAdmin = in_array('owner', $user['role_slugs'] ?? [], true);
+        if (!$isAdmin) {
+            foreach ($sales as &$csRow) {
+                unset($csRow['total_cogs'], $csRow['gross_profit']);
+            }
+            unset($csRow);
+        }
 
         $payStmt = $pdo->prepare("
             SELECT cp.*, s.`receipt_number` AS sale_receipt_number, u.`full_name` AS recorded_by_name
@@ -920,6 +939,17 @@ class PosCustomerDebtController extends BaseApiController
                    c.`customer_code`,
                    c.`full_name` AS customer_name,
                    c.`phone` AS customer_phone,
+                   (
+                     SELECT GROUP_CONCAT(
+                       CASE
+                         WHEN si.`quantity` > 1 THEN CONCAT(si.`product_name_snapshot`, ' (x', TRIM(TRAILING '.' FROM TRIM(TRAILING '0' FROM CAST(si.`quantity` AS CHAR))), ')')
+                         ELSE si.`product_name_snapshot`
+                       END
+                       ORDER BY si.`id` ASC SEPARATOR ', '
+                     )
+                     FROM `sale_items` si
+                     WHERE si.`sale_id` = s.`id`
+                   ) AS product_names,
                    s.`sale_date`,
                    s.`total_amount`,
                    (s.`total_amount` - s.`outstanding_balance`) AS total_paid,

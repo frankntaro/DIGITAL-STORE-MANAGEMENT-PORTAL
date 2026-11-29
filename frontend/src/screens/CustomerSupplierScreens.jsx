@@ -31,26 +31,30 @@ function normalizeDialPhone(phone) {
   return digits;
 }
 
-function buildDebtReminderMessage({ customerName, receiptNumber, balance, dueDate, t }) {
+function buildDebtReminderMessage({ customerName, productNames, saleDate, receiptNumber, balance, dueDate, t }) {
   const formattedBalance = formatTZS(balance);
   const duePart = dueDate
     ? t(' (Due Date: {date})', { date: formatDate(dueDate) })
     : '';
-  if (receiptNumber) {
+  const productLabel = String(productNames || '').trim() || (receiptNumber ? t('Invoice {receipt}', { receipt: receiptNumber }) : t('Credit Purchase'));
+
+  if (saleDate) {
     return t(
-      'Hello {name}, this is a friendly payment reminder from KAMPANGO PHONES AND ELECTRONICS regarding Invoice {receipt}. Your remaining balance is {balance}{duePart}. Thank you for your business!',
+      'Hello {name}, this is a payment reminder from KAMPANGO PHONES AND ELECTRONICS regarding your credit for {product} purchased on {saleDate}. Your remaining balance is {balance}{duePart}. Thank you for doing business with us!',
       {
         name: customerName || t('Customer'),
-        receipt: receiptNumber,
+        product: productLabel,
+        saleDate: formatDate(saleDate),
         balance: formattedBalance,
         duePart,
       }
     );
   }
   return t(
-    'Hello {name}, this is a friendly payment reminder from KAMPANGO PHONES AND ELECTRONICS. Your total outstanding balance is {balance}{duePart}. Thank you for your business!',
+    'Hello {name}, this is a payment reminder from KAMPANGO PHONES AND ELECTRONICS regarding your credit for {product}. Your remaining balance is {balance}{duePart}. Thank you for doing business with us!',
     {
       name: customerName || t('Customer'),
+      product: productLabel,
       balance: formattedBalance,
       duePart,
     }
@@ -380,9 +384,21 @@ export function CustomerProfileScreen({ customerId, onBack, onRecordRepayment })
             </a>
           )}
           {Number(customer.outstanding_debt) > 0 && normalizeDialPhone(customer.phone) && (() => {
+            const openCreditSales = sales.filter(
+              (s) => s.status === 'completed' && Number(s.outstanding_balance) > 0
+            );
+            const combinedProducts = openCreditSales
+              .map((s) => s.product_names)
+              .filter(Boolean)
+              .join(', ');
+            const latestCreditSale = openCreditSales[0] || null;
             const reminderText = buildDebtReminderMessage({
               customerName: customer.full_name,
+              productNames: combinedProducts,
+              saleDate: latestCreditSale?.sale_date || null,
+              receiptNumber: latestCreditSale?.receipt_number || '',
               balance: customer.outstanding_debt,
+              dueDate: latestCreditSale?.due_date || null,
               t,
             });
             return (
@@ -644,6 +660,8 @@ export function DebtManagementScreen({ onOpenRepayment }) {
                   const reminderText = dialPhone
                     ? buildDebtReminderMessage({
                         customerName: d.customer_name,
+                        productNames: d.product_names,
+                        saleDate: d.sale_date,
                         receiptNumber: d.receipt_number,
                         balance: d.outstanding_balance,
                         dueDate: d.due_date,
@@ -666,7 +684,14 @@ export function DebtManagementScreen({ onOpenRepayment }) {
                           <p className="text-[11px] text-slate-400">{d.customer_phone || '—'}</p>
                         )}
                       </td>
-                      <td className="py-3 px-4 font-bold text-blue-600">{d.receipt_number}</td>
+                      <td className="py-3 px-4">
+                        <p className="font-bold text-blue-600">{d.receipt_number}</p>
+                        {d.product_names && (
+                          <p className="text-[10px] text-slate-500 line-clamp-1 max-w-[200px]" title={d.product_names}>
+                            {d.product_names}
+                          </p>
+                        )}
+                      </td>
                       <td className="py-3 px-4 text-slate-600">{formatDate(d.due_date)}</td>
                       <td className="py-3 px-4 text-right">{formatTZS(d.total_amount)}</td>
                       <td className="py-3 px-4 text-right font-extrabold text-red-600">
