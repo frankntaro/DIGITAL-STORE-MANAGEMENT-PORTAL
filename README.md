@@ -7,11 +7,11 @@ A complete, offline-capable retail management system for mobile phones, electron
 
 ## 2. Default Employee Accounts (RBAC Verification)
 
-| Role | Username | Password | Access Level |
+| Role | Username | Access Level |
 | :--- | :--- | :--- | :--- |
-| **Shop Owner / Super Admin** | `admin` | `admin123` | Full system access, financial P&L reports, approvals, employee & settings management |
-| **Sales Attendant / Cashier** | `amina` | `cashier123` | POS sales, customer registration, cash receipts, debt repayments (max 5% discount limit) |
-| **Inventory / Stock Manager** | `baraka` | `stock123` | Product registration, goods receipt, stock monitoring, and stock adjustments |
+| **Shop Owner / Super Admin** | `admin` |  Full system access, financial P&L reports, approvals, employee & settings management |
+| **Sales Attendant / Cashier** | `amina` |POS sales, customer registration, cash receipts, debt repayments (max 5% discount limit) |
+| **Inventory / Stock Manager** | `baraka` | Product registration, goods receipt, stock monitoring, and stock adjustments |
 
 ---
 
